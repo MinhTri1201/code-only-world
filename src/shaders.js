@@ -2,7 +2,7 @@
 // Every pixel casts a ray, finds the procedural terrain or ocean, lights it
 // with a physically based sun + sky, and adds aerial perspective.
 
-import { WORLD, ATMO, glf, glv3 } from './config.js';
+import { WORLD, ATMO, CLOUDS, glf, glv3 } from './config.js';
 
 export const VERT = /* glsl */ `#version 300 es
 void main() {
@@ -24,6 +24,7 @@ uniform vec3  uSunDir;
 uniform vec3  uSunE;        // sunlight reaching the ground (CPU, atmosphere.js)
 uniform vec3  uSkyAmb;      // sky ambient light (CPU, atmosphere.js)
 uniform float uExposure;
+uniform vec3  uSunECloud;   // sunlight at cloud height (stays on after ground sunset)
 
 #define PI 3.14159265359
 const float WATER_LEVEL = ${glf(WORLD.waterLevel)};
@@ -40,6 +41,13 @@ const float H_R   = ${glf(ATMO.hR)};
 const float H_M   = ${glf(ATMO.hM)};
 const float MIE_G = ${glf(ATMO.mieG)};
 const float SUN_I = ${glf(ATMO.sunIntensity)};
+
+const float CL_BOT  = ${glf(CLOUDS.bottom)};
+const float CL_TOP  = ${glf(CLOUDS.top)};
+const float CL_MAX  = ${glf(CLOUDS.maxDist)};
+const float CL_COV  = ${glf(CLOUDS.coverage)};
+const float CL_EXT  = ${glf(CLOUDS.extinction)};
+const vec2  CL_WIND = vec2(${glf(CLOUDS.wind[0])}, ${glf(CLOUDS.wind[1])});
 
 // ---------------------------------------------------------------- noise ----
 // Must match terrain.js exactly (that is what you walk on).
@@ -186,6 +194,164 @@ vec3 skyColor(vec3 ro, vec3 rd, int steps) {
   return scat;
 }
 
+// -------------------------------------------------------------- clouds ----
+// Cumulus layer between CL_BOT and CL_TOP: a 2D coverage map decides where
+// clouds are and how tall they grow, 3D noise erodes the edges into puffs.
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+float noise3(vec3 x) {
+  vec3 i = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash13(i), hash13(i + vec3(1, 0, 0)), f.x),
+                 mix(hash13(i + vec3(0, 1, 0)), hash13(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(hash13(i + vec3(0, 0, 1)), hash13(i + vec3(1, 0, 1)), f.x),
+                 mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+
+// 0..1, how cloudy the column above xz is
+// (fine = false skips the smallest octave: cheaper, for lighting and skipping)
+float cloudCoverage(vec2 xz, bool fine) {
+  vec2 q = (xz - CL_WIND * uTime) * 0.00042;
+  float c = 0.5 * noised(q).x + 0.3 * noised(M2 * q * 2.6 + 3.7).x;
+  if (fine) c += 0.14 * noised(M2 * M2 * q * 6.3 + 9.1).x;
+  c = 0.5 + 0.5 * c;
+  return smoothstep(1.0 - CL_COV - 0.12, 1.0 - CL_COV + 0.42, c);
+}
+
+// h01: 0 at the cloud base, 1 at CL_TOP. The coverage is thresholded by a
+// height profile, so only the densest cores reach high up: flat bases and
+// rounded, dome-like tops instead of straight walls.
+float cloudShape(float h01, float cov) {
+  float prof = smoothstep(0.0, 0.06, h01) * (1.0 - smoothstep(0.08, 1.0, h01));
+  return clamp((cov - (1.0 - prof)) / max(prof, 0.05), 0.0, 1.0);
+}
+
+// Smooth large-scale shape only (no puffs): used to skip empty air quickly.
+float cloudBase(vec3 p, bool fine) {
+  float h01 = (p.y - CL_BOT) / (CL_TOP - CL_BOT);
+  if (h01 < 0.0 || h01 > 1.0) return 0.0;
+  return cloudShape(h01, cloudCoverage(p.xz, fine));
+}
+
+float cloudDensity(vec3 p, int octaves) {
+  float base = cloudBase(p, octaves > 1);
+  if (base < 0.03) return 0.0;
+  // puffs: 3D noise that drifts with the wind and boils upward slowly
+  vec3 q = (p - vec3(CL_WIND.x, -1.5, CL_WIND.y) * uTime) * 0.0026;
+  float n = 0.0, a = 0.6, w = 0.0;
+  for (int i = 0; i < 3; i++) {
+    if (i >= octaves) break;
+    n += a * noise3(q);
+    w += a;
+    q = q * 2.9 + vec3(1.7, 9.2, 4.1);
+    a *= 0.45;
+  }
+  n /= w;
+  // erode (remap): thin parts lose the most, cores stay solid
+  float e = 0.15 + 0.6 * n;
+  return clamp((base - e) / (1.0 - e) * 1.6, 0.0, 1.0);
+}
+
+float hgPhase(float c, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / (4.0 * PI * pow(1.0 + g2 - 2.0 * g * c, 1.5));
+}
+
+// Light + transmittance of the clouds along a ray segment that ends at tEnd.
+// hazeCol: what distant clouds fade into (the sky / air colour behind them).
+vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, vec3 hazeCol) {
+  float t0, t1;
+  if (abs(rd.y) < 1e-4) {
+    if (ro.y < CL_BOT || ro.y > CL_TOP) return vec4(0.0, 0.0, 0.0, 1.0);
+    t0 = 0.0; t1 = CL_MAX;
+  } else {
+    float ta = (CL_BOT - ro.y) / rd.y, tb = (CL_TOP - ro.y) / rd.y;
+    t0 = max(min(ta, tb), 0.0);
+    t1 = max(ta, tb);
+  }
+  // Grazing rays: only the first 7 km inside the layer matter (the rest is
+  // hidden behind it or lost in haze), which keeps the steps short.
+  t1 = min(min(t1, t0 + 7000.0), min(tEnd, CL_MAX));
+  if (t1 <= t0) return vec4(0.0, 0.0, 0.0, 1.0);
+
+  // Coarse steps through empty air; when the smooth shape says "cloud",
+  // step back and walk through it with short steps (detail where it shows).
+  float dtc = clamp((t1 - t0) / 20.0, 60.0, 600.0);
+  
+  // interleaved gradient noise: an even, low-sparkle per-pixel offset
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588 * floor(fract(uTime) * 61.0), vec2(0.06711056, 0.00583715))));
+  float t = t0 + dtc * jitter;
+  bool fine = false;
+  float missLen = 0.0, tDone = t0; // tDone: already walked finely up to here
+
+  float nu = dot(rd, uSunDir);
+  float phase = mix(hgPhase(nu, 0.72), hgPhase(nu, -0.2), 0.35);
+  float phase2 = mix(hgPhase(nu, 0.36), hgPhase(nu, -0.1), 0.35);
+  vec3 sunL = uSunECloud;
+  vec3 col = vec3(0.0);
+  float T = 1.0;
+  for (int i = 0; i < 56; i++) {
+    if (t > t1) break;
+    vec3 p = ro + rd * t;
+    if (!fine) {
+      if (cloudBase(p, false) > 0.03) {
+        fine = true; missLen = 0.0;
+        t = max(t - dtc, tDone);
+        t += clamp(t * 0.006, 30.0, 160.0) * jitter;
+      }
+      else t += dtc;
+      continue;
+    }
+    // longer steps and fewer noise octaves far away
+    float dtf = clamp(t * 0.006, 30.0, 160.0);
+    float d = cloudDensity(p, t < 3500.0 ? 3 : (t < 9000.0 ? 2 : 1));
+    if (d > 0.002) {
+      missLen = 0.0;
+      // optical depth towards the sun, 3 widening steps
+      float od = 0.0;
+      if (sunL.x > 1e-3) {
+        od = cloudDensity(p + uSunDir * 90.0, 1) * 160.0
+           + cloudBase(p + uSunDir * 420.0, false) * 0.6 * 520.0;
+        od *= CL_EXT;
+      }
+      // two scattering "octaves" fake the bright multiple scattering of clouds
+      float beer = exp(-od) * phase + 0.5 * exp(-0.25 * od) * phase2;
+      float powder = 1.0 - 0.7 * exp(-d * 5.0);
+      float h01 = (p.y - CL_BOT) / (CL_TOP - CL_BOT);
+      vec3 L = sunL * beer * powder * 2.2
+             + uSkyAmb * mix(0.35, 1.0, h01) * 1.1;
+      float sT = exp(-CL_EXT * d * dtf);
+      float fog = exp(-t * 0.00008) * smoothstep(CL_MAX, CL_MAX * 0.6, t);
+      col += T * (L * (1.0 - sT) * fog + hazeCol * (1.0 - sT) * (1.0 - fog));
+      T *= sT;
+      if (T < 0.04) break;
+      if (T * fog < 0.015) break; // the rest is lost in haze anyway
+    } else if ((missLen += dtf) > 200.0) {
+      fine = false; // left the cloud: back to big steps
+      tDone = t;
+    }
+    t += dtf;
+  }
+  return vec4(col, T);
+}
+
+// Soft shadow of the clouds on a point of the ground. Uses the smooth shape
+// only (no puffs), so shadow edges are soft like real cloud shadows.
+float cloudShadow(vec3 p) {
+  float sy = max(uSunDir.y, 0.05);
+  vec3 q = p + uSunDir * ((CL_BOT + 0.3 * (CL_TOP - CL_BOT) - p.y) / sy);
+  float cov = cloudCoverage(q.xz, false);
+  // vertical column of cloud left after the puffs erode the thin parts
+  // (same erosion as cloudDensity with average noise)
+  vec3 sh = vec3(cloudShape(0.12, cov), cloudShape(0.3, cov), cloudShape(0.55, cov));
+  vec3 e = clamp((sh - 0.45) / 0.55 * 1.6, 0.0, 1.0);
+  float col = (e.x + e.y + e.z) / 3.0 * (CL_TOP - CL_BOT) * 0.6;
+  return max(exp(-CL_EXT * col / sy), 0.08);
+}
+
 // ----------------------------------------------------------- materials ----
 vec3 terrainAlbedo(vec3 p, vec3 n) {
   float r = 0.5 + 0.5 * noised(p.xz * 0.04).x;
@@ -208,7 +374,7 @@ vec3 terrainAlbedo(vec3 p, vec3 n) {
 vec3 shadeTerrain(vec3 p, vec3 n, float t) {
   vec3 alb = terrainAlbedo(p, n);
   float dif = max(dot(n, uSunDir), 0.0);
-  if (dif > 0.0) dif *= softShadow(p + n * 0.3, uSunDir);
+  if (dif > 0.0) dif *= softShadow(p + n * 0.3, uSunDir) * cloudShadow(p);
   float skyVis = 0.5 + 0.5 * n.y;
   // cheap ambient occlusion: valleys are darker than ridges
   float ao = clamp(0.55 + (p.y - terrain(p.xz + n.xz * 6.0, 6)) * 0.08, 0.3, 1.0);
@@ -266,7 +432,7 @@ void main() {
       vec3 absorb = exp(-(t - tw) * vec3(0.45, 0.09, 0.06));
       under = shadeTerrain(pt, nt, t) * absorb + deep * (1.0 - absorb);
     }
-    col = mix(under, refl, fres) + uSunE * spec * fres;
+    col = mix(under, refl, fres) + uSunE * spec * fres * cloudShadow(p);
     tEnd = tw;
   } else if (t > 0.0) {
     // --- land
@@ -283,6 +449,8 @@ void main() {
     float disk = smoothstep(0.99996, 0.99999, sunCos);
     col = scat + trans * SUN_I * 4000.0 * disk;
     col += vec3(0.0006, 0.0009, 0.0018); // faint night-sky glow
+    vec4 cl = marchClouds(ro, rd, 1e9, scat);
+    col = col * cl.w + cl.xyz;
   }
 
   if (!sky) {
@@ -290,6 +458,11 @@ void main() {
     vec3 scat, trans;
     atmosphere(ro.y, rd, tEnd, 12, scat, trans);
     col = col * trans + scat;
+    // clouds between the eye and the ground (only when flying near/above them)
+    if (ro.y > CL_BOT - 50.0) {
+      vec4 cl = marchClouds(ro, rd, tEnd, skyColor(ro, vec3(rd.x, abs(rd.y), rd.z), 8));
+      col = col * cl.w + cl.xyz;
+    }
   }
 
   col = acesFilm(col * uExposure);

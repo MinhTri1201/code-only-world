@@ -1,7 +1,7 @@
 import { WORLD } from './config.js';
 import { VERT, FRAG } from './shaders.js';
 import { terrainHeight, findSpawn } from './terrain.js';
-import { sunDirection, sunIrradiance, skyAmbient } from './atmosphere.js';
+import { frameLighting } from './atmosphere.js';
 import { Controls } from './controls.js';
 
 const params = new URLSearchParams(location.search);
@@ -49,7 +49,7 @@ gl.useProgram(prog);
 gl.bindVertexArray(gl.createVertexArray());
 
 const U = {};
-for (const n of ['uRes', 'uTime', 'uCamPos', 'uCamRot', 'uTanHalfFov', 'uSunDir', 'uSunE', 'uSkyAmb', 'uExposure'])
+for (const n of ['uRes', 'uTime', 'uCamPos', 'uCamRot', 'uTanHalfFov', 'uSunDir', 'uSunE', 'uSkyAmb', 'uExposure', 'uSunECloud'])
   U[n] = gl.getUniformLocation(prog, n);
 
 // ---------------------------------------------------------------- state ----
@@ -137,13 +137,7 @@ function render(time) {
   // Sun light + sky ambient change slowly: recompute only when the time moves.
   const key = timeOfDay.toFixed(3) + '|' + Math.round(player.y);
   if (!cachedSun || cachedSun.key !== key) {
-    const sun = sunDirection(timeOfDay);
-    const sunE = sunIrradiance(player.y, sun), amb = skyAmbient(player.y, sun);
-    // Auto exposure, like an eye/camera: brighter scene -> shorter exposure.
-    const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    const sceneLum = (lum(sunE) * Math.max(sun[1], 0)) / Math.PI + lum(amb);
-    const autoExp = Math.min(25, 0.8 * Math.pow(1.8 / Math.max(sceneLum, 1e-4), 0.6));
-    cachedSun = { key, sun, sunE, amb, autoExp };
+    cachedSun = { key, ...frameLighting(timeOfDay, player.y) };
   }
 
   const cp = Math.cos(player.pitch), sp = Math.sin(player.pitch);
@@ -165,6 +159,7 @@ function render(time) {
   gl.uniform3fv(U.uSunDir, cachedSun.sun);
   gl.uniform3fv(U.uSunE, cachedSun.sunE);
   gl.uniform3fv(U.uSkyAmb, cachedSun.amb);
+  gl.uniform3fv(U.uSunECloud, cachedSun.sunECloud);
   gl.uniform1f(U.uExposure, exposure * cachedSun.autoExp);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }

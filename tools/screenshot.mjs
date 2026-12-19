@@ -15,6 +15,8 @@ const PRESETS = {
   sunset: 't=17.75&cam=0,8,0,-1.2,0.05',
   noon_aerial: 't=12&cam=0,180,0,0.6,-0.25',
   night: 't=22',
+  clouds: 't=15&cam=0,6,0,2.4,0.32',
+  sunset_sun: 't=17.95&cam=0,8,0,1.94,0.1',
 };
 
 const [, , customQuery, customName] = process.argv;

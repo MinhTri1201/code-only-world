@@ -1,7 +1,7 @@
 // JS mirror of the shader's atmosphere, run once per frame on the CPU to get
 // the sunlight colour and sky ambient light (the same for every pixel).
 
-import { ATMO } from './config.js';
+import { ATMO, CLOUDS } from './config.js';
 
 const { earthRadius: RE, atmoRadius: RA, betaR, betaM, hR, hM, sunIntensity } = ATMO;
 
@@ -92,4 +92,21 @@ export function sunDirection(hours) {
   const x = Math.cos(a), y = Math.sin(a) * 0.92, z = 0.38;
   const l = Math.hypot(x, y, z);
   return [x / l, y / l, z / l];
+}
+
+// Everything the shader needs about light for one frame, plus auto exposure.
+export function frameLighting(hours, eyeY) {
+  const sun = sunDirection(hours);
+  const sunE = sunIrradiance(eyeY, sun), amb = skyAmbient(eyeY, sun);
+  // Clouds sit ~2 km up: their sunlight is redder at dusk and lasts after the
+  // ground is already in shadow (that is what makes pink sunset clouds).
+  const sunECloud = sunIrradiance(CLOUDS.bottom + 400, sun);
+  // Auto exposure, like an eye/camera: brighter scene -> shorter exposure.
+  const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  // At dusk the sky and sunlit clouds are the brightest thing in view, so a
+  // camera exposes for them (otherwise sunset clouds blow out to white).
+  const groundLum = (lum(sunE) * Math.max(sun[1], 0)) / Math.PI + lum(amb);
+  const sceneLum = Math.max(groundLum, 0.1 * lum(sunECloud));
+  const autoExp = Math.min(25, 0.8 * Math.pow(1.8 / Math.max(sceneLum, 1e-4), 0.6));
+  return { sun, sunE, amb, sunECloud, autoExp };
 }

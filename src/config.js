@@ -21,6 +21,17 @@ export const ATMO = {
   sunIntensity: 22.0,
 };
 
+// Volumetric cumulus layer (metres). Raymarched in the shader; the CPU only
+// needs the base height to get the (redder, longer-lasting) sunlight up there.
+export const CLOUDS = {
+  bottom: 1500.0,        // cloud base
+  top: 3300.0,           // tallest tops
+  maxDist: 28000.0,      // stop marching clouds this far away
+  coverage: 0.52,        // 0 = clear sky, 1 = overcast
+  extinction: 0.016,     // per metre at density 1
+  wind: [7.0, 2.5],      // m/s
+};
+
 // Format a JS number as a GLSL float literal.
 export const glf = (v) => {
   const s = String(v);
