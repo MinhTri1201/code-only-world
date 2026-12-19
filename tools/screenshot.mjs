@@ -19,6 +19,8 @@ const PRESETS = {
   sunset_sun: 't=17.95&cam=0,8,0,1.94,0.1',
   night_sky: 't=22&cam=0,6,0,-2.09,0.75',
   moonlit: 't=23&cam=0,120,0,-2.6,-0.12',
+  forest: 't=10&cam=0,20,0,2.2,-0.08',
+  dusk: 't=18.05&cam=0,8,0,-1.2,0.12',
 };
 
 const [, , customQuery, customName] = process.argv;

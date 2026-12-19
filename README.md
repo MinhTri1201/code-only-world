@@ -34,15 +34,24 @@ shader.
 - **Soft shadows:** a second ray goes toward the sun to check what blocks it.
 - **Water:** animated noise normals, Fresnel reflection of the sky, and light
   absorption with depth (shallow = turquoise, deep = dark).
+- **Clouds:** a cumulus layer at 1.5–3.3 km, raymarched through 3D noise.
+  Coarse steps skip clear air, short steps walk through clouds. They drift
+  with the wind, cast soft shadows, and use sunlight from cloud height, so
+  they turn orange and then pink after the ground is already in shadow.
+- **Night:** procedural stars (twinkling, turning with the hours), a faint
+  Milky Way and a full moon whose soft blue light casts shadows, lights the
+  clouds and glints on the water.
+- **Trees:** one possible tree per 10 m grid cell, only on gentle grassy
+  slopes inside noise-shaped forests. Near the camera they are real SDF
+  pines and broadleaf trees with trunks and shadows; further away their
+  crowns are painted on the ground; far away it is just a forest tint.
 
 ## Working on it from a Claude cloud session
 
 Just describe what you want. `CLAUDE.md` tells Claude the rules (code only, no
 assets) and how to take headless screenshots to check its own work. Ideas:
 
-- "Add volumetric clouds that cast shadows on the terrain."
-- "Add trees and grass made from SDFs/noise, with distance-based detail."
-- "Add stars and a moon at night."
+- "Add grass made from noise, with distance-based detail."
 - "Add rain and wet, darker ground."
 - "Make it a game: collect 10 glowing stones hidden around the island, with a timer."
 - "Add reflections of the mountains in the lakes."

@@ -40,6 +40,15 @@ export const MOON = {
   radius: 0.0095,               // angular radius in radians (~2x real)
 };
 
+// Procedural trees: one possible tree per grid cell, only on gentle grassy
+// slopes inside noise-shaped forest patches. Real 3D (SDF) trees up close,
+// crown "dots" painted on the ground further out, then just a forest tint.
+export const TREES = {
+  cell: 10.0,        // metres per grid cell (max one tree each)
+  near: 320.0,       // 3D trees up to this distance
+  maxHeight: 17.0,
+};
+
 // Format a JS number as a GLSL float literal.
 export const glf = (v) => {
   const s = String(v);

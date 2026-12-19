@@ -2,7 +2,7 @@
 // Every pixel casts a ray, finds the procedural terrain or ocean, lights it
 // with a physically based sun + sky, and adds aerial perspective.
 
-import { WORLD, ATMO, CLOUDS, MOON, glf, glv3 } from './config.js';
+import { WORLD, ATMO, CLOUDS, MOON, TREES, glf, glv3 } from './config.js';
 
 export const VERT = /* glsl */ `#version 300 es
 void main() {
@@ -53,6 +53,10 @@ const float CL_COV  = ${glf(CLOUDS.coverage)};
 const float CL_EXT  = ${glf(CLOUDS.extinction)};
 const vec2  CL_WIND = vec2(${glf(CLOUDS.wind[0])}, ${glf(CLOUDS.wind[1])});
 
+const float TREE_CELL = ${glf(TREES.cell)};
+const float TREE_NEAR = ${glf(TREES.near)};
+const float TREE_TOP  = ${glf(TREES.maxHeight + 2)};
+
 const float MOON_R  = ${glf(MOON.radius)};
 const vec3  MOON_TINT = ${glv3(MOON.tint)};
 
@@ -94,7 +98,12 @@ float terrain(vec2 xz, int octaves) {
 }
 
 // ------------------------------------------------------------ raymarch ----
-float castTerrain(vec3 ro, vec3 rd, float tmax) {
+// can: the parts of the ray inside the tree layer (< TREE_TOP above the
+// ground) near the camera, so the tree pass only walks those: x..y is the
+// first stretch, z is where the last one starts (-1 = none).
+float castTerrain(vec3 ro, vec3 rd, float tmax, out vec3 can) {
+  can = vec3(-1.0);
+  bool inside = false;
   float tmin = 0.1;
   if (ro.y > T_TOP) {
     if (rd.y >= 0.0) return -1.0;
@@ -105,6 +114,12 @@ float castTerrain(vec3 ro, vec3 rd, float tmax) {
   for (int i = 0; i < 400; i++) {
     vec3 p = ro + t * rd;
     float h = p.y - terrain(p.xz, 9);
+    if (t < TREE_NEAR) {
+      bool now = h < TREE_TOP;
+      if (now && !inside) { if (can.x < 0.0) can.x = t; else can.z = t; }
+      if (!now && inside && can.y < 0.0) can.y = t;
+      inside = now;
+    }
     if (abs(h) < 0.0015 * t) return t;
     if (t > tmax) return -1.0;
     t += 0.4 * h;
@@ -218,12 +233,20 @@ float noise3(vec3 x) {
                  mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
 
+// plain 2D value noise (-1..1), cheaper than noised() when no slope is needed
+float vnoise(vec2 x) {
+  vec2 p = floor(x), w = fract(x);
+  vec2 u = w * w * (3.0 - 2.0 * w);
+  float a = hash12(p), b = hash12(p + vec2(1, 0)), c = hash12(p + vec2(0, 1)), d = hash12(p + vec2(1, 1));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 // 0..1, how cloudy the column above xz is
 // (fine = false skips the smallest octave: cheaper, for lighting and skipping)
 float cloudCoverage(vec2 xz, bool fine) {
   vec2 q = (xz - CL_WIND * uTime) * 0.00042;
-  float c = 0.5 * noised(q).x + 0.3 * noised(M2 * q * 2.6 + 3.7).x;
-  if (fine) c += 0.14 * noised(M2 * M2 * q * 6.3 + 9.1).x;
+  float c = 0.5 * vnoise(q) + 0.3 * vnoise(M2 * q * 2.6 + 3.7);
+  if (fine) c += 0.14 * vnoise(M2 * M2 * q * 6.3 + 9.1);
   c = 0.5 + 0.5 * c;
   return smoothstep(1.0 - CL_COV - 0.12, 1.0 - CL_COV + 0.42, c);
 }
@@ -317,14 +340,15 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, vec3 hazeCol) {
     }
     // longer steps and fewer noise octaves far away
     float dtf = clamp(t * 0.006, 30.0, 160.0);
-    float d = cloudDensity(p, t < 3500.0 ? 3 : (t < 9000.0 ? 2 : 1));
+    float d = cloudDensity(p, t < 2500.0 ? 3 : (t < 7000.0 ? 2 : 1));
     if (d > 0.002) {
       missLen = 0.0;
       // optical depth towards the sun, 3 widening steps
       float od = 0.0;
       if (sunL.x > 1e-4) {
-        od = cloudDensity(p + lDir * 90.0, 1) * 160.0
-           + cloudBase(p + lDir * 420.0, false) * 0.6 * 520.0;
+        // smooth shape only: the puffs matter little for the light inside
+        od = (cloudBase(p + lDir * 100.0, false) * 180.0
+            + cloudBase(p + lDir * 420.0, false) * 520.0) * 0.6;
         od *= CL_EXT;
       }
       // two scattering "octaves" fake the bright multiple scattering of clouds
@@ -434,6 +458,247 @@ float cloudShadow(vec3 p) {
   return max(exp(-CL_EXT * col / sy), 0.08);
 }
 
+// --------------------------------------------------------------- trees ----
+// Where forests grow: noise patches, not too high, not wet, gentle slopes.
+float forestPatch(vec2 xz) {
+  float f = 0.5 + 0.5 * (0.65 * noised(xz * 0.0024 + 31.0).x + 0.35 * noised(xz * 0.0095 - 7.0).x);
+  return smoothstep(0.4, 0.58, f);
+}
+float forestMask(vec2 xz, float h, float ny) {
+  float hOK = smoothstep(WATER_LEVEL + 2.5, WATER_LEVEL + 6.0, h) * (1.0 - smoothstep(42.0, 62.0, h));
+  return forestPatch(xz) * hOK * smoothstep(0.86, 0.95, ny);
+}
+
+struct Tree {
+  vec3 pos;      // base on the ground
+  float h;       // height
+  float r;       // crown radius
+  float conifer; // 1 = pine/fir, 0 = broadleaf
+  float seed;
+};
+
+// The tree of one grid cell, if it has one. ground: false skips the terrain
+// look-ups (used for the cheap far-away crown dots, which know the ground).
+bool treeAt(vec2 cell, out Tree tr) {
+  float h1 = hash13(vec3(cell, 1.7));
+  if (h1 > 0.9) return false;
+  vec2 jit = (vec2(hash13(vec3(cell, 5.3)), hash13(vec3(cell, 9.1))) - 0.5) * 0.6;
+  vec2 pos = (cell + 0.5 + jit) * TREE_CELL;
+  if (h1 > 0.9 * forestPatch(pos)) return false;
+  float g = terrain(pos, 5);
+  if (g < WATER_LEVEL + 2.5 || g > 62.0) return false;
+  // large-scale slope (3 octaves are enough to tell gentle from steep)
+  float g3 = terrain(pos, 3);
+  float gx = terrain(pos + vec2(3.0, 0.0), 3), gz = terrain(pos + vec2(0.0, 3.0), 3);
+  float ny = 3.0 / length(vec3(g3 - gx, 3.0, g3 - gz));
+  if (h1 > 0.9 * forestMask(pos, g, ny)) return false;
+  float r3 = hash13(vec3(cell, 3.3)), r4 = hash13(vec3(cell, 4.4));
+  tr.pos = vec3(pos.x, g, pos.y);
+  tr.h = mix(6.0, 16.5, r3 * r3);
+  tr.conifer = g + 16.0 * r4 > 24.0 ? 1.0 : 0.0;  // pines higher up
+  tr.r = tr.conifer > 0.5 ? tr.h * 0.24 : tr.h * 0.36;
+  // keep the crown inside its own cell (the ray walk visits one cell at a time)
+  tr.r = min(tr.r, (0.5 - max(abs(jit.x), abs(jit.y))) * TREE_CELL - 0.1);
+  tr.seed = r4;
+  return true;
+}
+
+// Signed distance to a tree (crown + trunk); q is relative to the base.
+// mat: 0 crown, 1 trunk
+float treeSDF(vec3 q, Tree tr, out float mat) {
+  float crown;
+  if (tr.conifer > 0.5) {
+    float L = tr.h * 0.82;
+    float y = tr.h - q.y;                       // depth below the tip
+    float rho = length(q.xz);
+    float tanA = tr.r / L;
+    // whorls of drooping branches: tiers whose tips hang lower, and a few
+    // branches around the trunk in each tier
+    float ph = y * 0.75 - rho * 0.32 + tr.seed * 7.0;
+    float f = fract(ph);
+    float tier = 0.62 + 0.38 * pow(f, 0.7) * (1.0 - smoothstep(0.86, 1.0, f));
+    float ang = atan(q.z, q.x);
+    float branches = 0.82 + 0.18 * sin(ang * 7.0 + floor(ph) * 2.3);
+    crown = (rho - tanA * y * tier * branches) * 0.8;
+    crown = max(crown, max(-y, y - L));
+    crown -= 0.5 * (noise3(q * 1.3 + tr.seed * 31.0) - 0.5) + 0.3 * (noise3(q * 3.1) - 0.5);
+  } else {
+    // broadleaf: a few overlapping lobes, then lumpy leaf clumps
+    float ry = tr.h * 0.34;
+    vec3 c = vec3(0.0, tr.h * 0.62, 0.0);
+    vec3 rad = vec3(tr.r, ry, tr.r);
+    crown = (length((q - c) / rad) - 1.0) * min(tr.r, ry);
+    for (int k = 0; k < 3; k++) {
+      float a = tr.seed * 6.28 + float(k) * 2.1;
+      vec3 o = vec3(cos(a) * 0.45 * tr.r, (hash13(vec3(tr.seed, float(k), 2.0)) - 0.3) * ry, sin(a) * 0.45 * tr.r);
+      float s = 0.55 + 0.2 * hash13(vec3(float(k), tr.seed, 5.0));
+      crown = min(crown, (length((q - c - o) / (rad * s)) - 1.0) * min(tr.r, ry) * s);
+    }
+    crown -= 1.2 * (noise3(q * 0.55 + tr.seed * 31.0) - 0.5) + 0.5 * (noise3(q * 1.5 + 7.0) - 0.5);
+  }
+  float rt = 0.1 + 0.014 * tr.h;
+  float trunk = max(length(q.xz) - rt * (1.0 - 0.25 * q.y / tr.h), max(q.y - tr.h * 0.7, -q.y - 2.0));
+  mat = trunk < crown ? 1.0 : 0.0;
+  return min(crown, trunk);
+}
+
+// Ray against the trees of the cells it crosses (2D DDA), nearest first.
+// Returns the hit distance or -1; tr/matOut describe what was hit.
+float castTrees(vec3 ro, vec3 rd, float t0, float t1, out Tree hitTree, out float matOut) {
+  matOut = 0.0;
+  t1 = min(t1, TREE_NEAR);
+  if (t1 <= t0) return -1.0;
+  vec2 p0 = (ro.xz + rd.xz * t0) / TREE_CELL;
+  vec2 cell = floor(p0);
+  vec2 dir = rd.xz;
+  vec2 st = vec2(dir.x >= 0.0 ? 1.0 : -1.0, dir.y >= 0.0 ? 1.0 : -1.0);
+  vec2 inv = TREE_CELL / max(abs(dir), vec2(1e-6));
+  vec2 tNext = t0 + ((cell + max(st, 0.0)) - p0) * st * inv;
+  float tc = t0;
+  for (int i = 0; i < 32; i++) {
+    float tOut = min(tNext.x, tNext.y);
+    Tree tr;
+    if (treeAt(cell, tr)) {
+      // the ray's lowest point in this cell must come near the tree top
+      float yMin = min(ro.y + rd.y * tc, ro.y + rd.y * tOut);
+      if (yMin < tr.pos.y + tr.h + 0.6) {
+        // bounding cylinder around the tree
+        vec2 oc = ro.xz - tr.pos.xz;
+        float R = tr.r + 0.8;
+        float a = dot(rd.xz, rd.xz), b = dot(oc, rd.xz), c = dot(oc, oc) - R * R;
+        float disc = b * b - a * c;
+        if (disc > 0.0) {
+          float sq = sqrt(disc);
+          float ta = max((-b - sq) / a, t0), tb = min((-b + sq) / a, t1);
+          // and between ground and tree top
+          if (abs(rd.y) > 1e-5) {
+            float ya = (tr.pos.y - 2.0 - ro.y) / rd.y, yb = (tr.pos.y + tr.h + 0.6 - ro.y) / rd.y;
+            ta = max(ta, min(ya, yb));
+            tb = min(tb, max(ya, yb));
+          }
+          float t = ta;
+          for (int k = 0; k < 24; k++) {
+            if (t > tb) break;
+            float m;
+            float d = treeSDF(ro + rd * t - tr.pos, tr, m);
+            if (d < 0.004 * t + 0.02) { hitTree = tr; matOut = m; return t; }
+            t += max(d * 0.7, 0.05);
+          }
+        }
+      }
+    }
+    if (tOut > t1) break;
+    tc = tOut;
+    if (tNext.x < tNext.y) { tNext.x += inv.x; cell.x += st.x; }
+    else                   { tNext.y += inv.y; cell.y += st.y; }
+  }
+  return -1.0;
+}
+
+vec3 treeNormal(vec3 q, Tree tr) {
+  float m;
+  vec2 e = vec2(0.06, 0.0);
+  return normalize(vec3(treeSDF(q + e.xyy, tr, m) - treeSDF(q - e.xyy, tr, m),
+                        treeSDF(q + e.yxy, tr, m) - treeSDF(q - e.yxy, tr, m),
+                        treeSDF(q + e.yyx, tr, m) - treeSDF(q - e.yyx, tr, m)));
+}
+
+vec3 shadeTree(vec3 p, vec3 rd, Tree tr, float mat) {
+  vec3 q = p - tr.pos;
+  vec3 n = treeNormal(q, tr);
+  float m;
+  // leaf / needle scale detail in the shading only
+  vec3 nn = vec3(noise3(q * 3.5), noise3(q * 3.5 + 11.0), noise3(q * 3.5 + 23.0)) - 0.5;
+  if (mat < 0.5) n = normalize(n + nn * 0.9);
+  float clump = 0.75 + 0.5 * noise3(q * 0.9 + 5.0);
+  vec3 alb;
+  if (mat > 0.5) alb = vec3(0.075, 0.058, 0.042);
+  else if (tr.conifer > 0.5) alb = mix(vec3(0.020, 0.038, 0.022), vec3(0.032, 0.050, 0.026), tr.seed);
+  else alb = mix(vec3(0.034, 0.052, 0.017), vec3(0.062, 0.072, 0.024), tr.seed);
+  if (mat < 0.5) alb *= clump;
+  else alb *= 0.8 + 0.4 * noise3(q * vec3(6.0, 0.8, 6.0)); // bark streaks
+  // occlusion: crevices between clumps and the inside/bottom of the crown
+  float ao = clamp(0.35 + 0.65 * treeSDF(q + n * 1.2, tr, m) / 1.2, 0.15, 1.0);
+  ao *= mix(0.45, 1.0, clamp(q.y / tr.h, 0.0, 1.0));
+  float dif = max(dot(n, uSunDir), 0.0);
+  float sh = 0.0;
+  if (uSunE.x > 1e-4) {
+    sh = softShadow(p + n * 0.4, uSunDir) * cloudShadow(p);
+    // the crown shades its own far side
+    sh *= clamp(0.3 + 0.7 * treeSDF(q + uSunDir * 2.0, tr, m) / 2.0, 0.0, 1.0);
+  }
+  // light shining through the leaves when looking toward the sun
+  float transl = mat > 0.5 ? 0.0 : pow(max(dot(rd, uSunDir), 0.0), 6.0) * 0.5;
+  float mdif = max(dot(n, uMoonDir), 0.0);
+  vec3 light = uSunE * (dif + transl) * sh / PI
+             + uMoonE * mdif * ao / PI
+             + uSkyAmb * (0.55 + 0.45 * n.y) * ao;
+  return alb * light;
+}
+
+// Shadows of nearby trees on the ground (crowns as soft spheres) and a bit
+// of darkening around each trunk. Walks the cells toward the sun.
+vec2 treeShadowAO(vec3 p, vec3 L) {
+  float sh = 1.0, ao = 1.0;
+  vec2 cell = floor(p.xz / TREE_CELL);
+  Tree tr;
+  if (treeAt(cell, tr)) {
+    vec2 dxz = p.xz - tr.pos.xz;
+    ao = 1.0 - 0.5 * exp(-dot(dxz, dxz) / (tr.r * tr.r * 0.9));
+  }
+  if (L.y < 0.05) return vec2(sh, ao);
+  // sample cells along the sun direction, as far as a tall tree's shadow reaches
+  vec2 sxz = L.xz / L.y;
+  for (int i = 0; i < 3; i++) {
+    vec2 c = floor((p.xz + sxz * (float(i) * 5.0 + 2.0)) / TREE_CELL);
+    if (i > 0 && c == cell) continue;
+    cell = c;
+    if (!treeAt(c, tr)) continue;
+    vec3 C = tr.pos + vec3(0.0, tr.h * (tr.conifer > 0.5 ? 0.45 : 0.62), 0.0);
+    float R = tr.r * (tr.conifer > 0.5 ? 0.9 : 1.0);
+    vec3 v = C - p;
+    float tca = dot(v, L);
+    if (tca < 0.0) continue;
+    float dd = sqrt(max(dot(v, v) - tca * tca, 0.0));
+    sh *= 1.0 - 0.85 * smoothstep(R + 0.05 * tca, R * 0.4, dd);
+  }
+  return vec2(sh, ao);
+}
+
+// Far away: no 3D trees, just the crowns painted on the ground ("dots"
+// from the same cells, so they line up with the 3D trees), fading into an
+// average forest colour once a cell is smaller than a pixel.
+// Returns (crown cover 0..1, crown shadow 0..1).
+vec2 forestCover(vec3 p, vec3 n, float t) {
+  float m = forestMask(p.xz, p.y, n.y);
+  if (m < 0.01) return vec2(0.0);
+  float avgCover = 0.9 * m * 0.55;
+  float px = t * 2.0 * uTanHalfFov / uRes.y;
+  float k = smoothstep(TREE_CELL * 0.25, TREE_CELL * 1.0, px);
+  float dots = 0.0, sdots = 0.0;
+  if (k < 1.0) {
+    vec2 cell = floor(p.xz / TREE_CELL);
+    float h1 = hash13(vec3(cell, 1.7));
+    if (h1 < 0.9 * m) {
+      vec2 jit = (vec2(hash13(vec3(cell, 5.3)), hash13(vec3(cell, 9.1))) - 0.5) * 0.6;
+      vec2 c = (cell + 0.5 + jit) * TREE_CELL;
+      float r = min(mix(2.6, 5.5, hash13(vec3(cell, 3.3))), (0.5 - max(abs(jit.x), abs(jit.y))) * TREE_CELL - 0.1);
+      dots = smoothstep(r, r * 0.4, length(p.xz - c));
+    }
+    // the crown's shadow, thrown away from the sun
+    if (uSunDir.y > 0.05) {
+      vec2 o = p.xz + uSunDir.xz / uSunDir.y * 6.0;
+      vec2 cs = floor(o / TREE_CELL);
+      if (hash13(vec3(cs, 1.7)) < 0.9 * m) {
+        vec2 jit = (vec2(hash13(vec3(cs, 5.3)), hash13(vec3(cs, 9.1))) - 0.5) * 0.6;
+        vec2 c = (cs + 0.5 + jit) * TREE_CELL;
+        sdots = smoothstep(3.8, 1.8, length(o - c));
+      }
+    }
+  }
+  return vec2(mix(dots, avgCover, k), mix(sdots, avgCover * 0.6, k) * (1.0 - mix(dots, avgCover, k)));
+}
+
 // ----------------------------------------------------------- materials ----
 vec3 terrainAlbedo(vec3 p, vec3 n) {
   float r = 0.5 + 0.5 * noised(p.xz * 0.04).x;
@@ -455,6 +720,15 @@ vec3 terrainAlbedo(vec3 p, vec3 n) {
 
 vec3 shadeTerrain(vec3 p, vec3 n, float t) {
   vec3 alb = terrainAlbedo(p, n);
+  // forests beyond the 3D trees: crowns painted on the ground
+  float cover = 0.0, cshadow = 0.0;
+  if (t > TREE_NEAR * 0.75) {
+    vec2 fc = forestCover(p, n, t) * smoothstep(TREE_NEAR * 0.75, TREE_NEAR, t);
+    cover = fc.x;
+    cshadow = fc.y;
+    float r = 0.5 + 0.5 * noised(p.xz * 0.05).x;
+    alb = mix(alb, mix(vec3(0.026, 0.044, 0.022), vec3(0.05, 0.065, 0.024), r), cover);
+  }
   float dif = max(dot(n, uSunDir), 0.0);
   if (dif > 0.0 && uSunE.x > 1e-4) dif *= softShadow(p + n * 0.3, uSunDir) * cloudShadow(p);
   // moonlight (only at night, when the sun needs no shadow ray)
@@ -463,6 +737,18 @@ vec3 shadeTerrain(vec3 p, vec3 n, float t) {
   float skyVis = 0.5 + 0.5 * n.y;
   // cheap ambient occlusion: valleys are darker than ridges
   float ao = clamp(0.55 + (p.y - terrain(p.xz + n.xz * 6.0, 6)) * 0.08, 0.3, 1.0);
+  if (t < TREE_NEAR * 0.65) {
+    vec2 ts = treeShadowAO(p, uMoonE.x > 1e-4 ? uMoonDir : uSunDir);
+    dif *= ts.x;
+    mdif *= ts.x;
+    ao *= ts.y;
+  } else {
+    // canopy shades itself; crowns throw shadows between them
+    float k = (1.0 - 0.85 * cshadow) * mix(1.0, 0.7, cover);
+    dif *= k;
+    mdif *= k;
+    ao *= mix(1.0, 0.8, cover);
+  }
   vec3 bounceDir = normalize(vec3(-uSunDir.x, 0.0, -uSunDir.z));
   float bounce = max(dot(n, bounceDir), 0.0) * 0.15;
   vec3 light = uSunE * dif / PI
@@ -495,13 +781,25 @@ void main() {
   float tw = rd.y < 0.0 ? (WATER_LEVEL - ro.y) / rd.y : -1.0;
   // Under water we only need terrain ~60 m deep: stop marching there.
   float tmax = tw > 0.0 ? min(MAX_DIST, tw + 60.0) : MAX_DIST;
-  float t = castTerrain(ro, rd, tmax);
+  vec3 can;
+  float t = castTerrain(ro, rd, tmax, can);
+  // trees in front of the ground (only near the camera, only where the ray
+  // runs close to the ground)
+  Tree tree;
+  float tmat = 0.0, tt = -1.0;
+  float tGround = t > 0.0 ? t : TREE_NEAR;
+  if (can.x >= 0.0) tt = castTrees(ro, rd, can.x, can.y > 0.0 ? can.y : tGround, tree, tmat);
+  if (tt < 0.0 && can.z > 0.0) tt = castTrees(ro, rd, can.z, tGround, tree, tmat);
 
   vec3 col;
   float tEnd;
   bool sky = false;
 
-  if (tw > 0.0 && (t < 0.0 || tw < t)) {
+  if (tt > 0.0 && (tw < 0.0 || tt < tw)) {
+    // --- tree
+    col = shadeTree(ro + rd * tt, rd, tree, tmat);
+    tEnd = tt;
+  } else if (tw > 0.0 && (t < 0.0 || tw < t)) {
     // --- ocean surface
     vec3 p = ro + rd * tw;
     vec3 n = waterNormal(p.xz, tw);
