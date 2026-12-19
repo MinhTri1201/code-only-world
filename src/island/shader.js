@@ -75,10 +75,15 @@ const float MOON_R  = ${glf(MOON.radius)};
 const vec3  MOON_TINT = ${glv3(MOON.tint)};
 
 // ---------------------------------------------------------------- noise ----
-// Must match world.js / ../terrain.js (that is what you walk on).
+// Must match world.js (that is what you walk on). The hash works on integer
+// lattice points with integer math, so it is bit-exact on every GPU and in
+// JS (a float hash amplifies tiny rounding/FMA differences into metres).
 float hash12(vec2 p) {
-  p = 50.0 * fract(p * 0.3183099 + vec2(0.71, 0.113));
-  return -1.0 + 2.0 * fract(p.x * p.y * (p.x + p.y));
+  uvec2 q = uvec2(ivec2(p) + 32768);
+  uint h = (q.x * 1597334677u) ^ (q.y * 3812015801u);
+  h = (h ^ (h >> 16u)) * 2246822519u;
+  h ^= h >> 13u;
+  return float(h >> 8u) * (2.0 / 16777216.0) - 1.0;
 }
 vec3 noised(vec2 x) {
   vec2 p = floor(x), w = fract(x);
@@ -234,7 +239,7 @@ float clearing(vec2 xz) {   // 0 where nothing may grow: trail, apron, station
 }
 float forestPatch(vec2 xz) {
   float f = 0.5 + 0.5 * (0.65 * noised(xz * 0.006 + 31.0).x + 0.35 * noised(xz * 0.021 - 7.0).x);
-  return smoothstep(0.3, 0.5, f);
+  return smoothstep(0.22, 0.44, f);
 }
 float forestMask(vec2 xz, float h, float ny) {
   float hOK = smoothstep(3.5, 6.0, h) * (1.0 - smoothstep(76.0, 80.0, h));
@@ -539,7 +544,7 @@ vec3 terrainAlbedo(vec3 p, inout vec3 n, out float wet, float t) {
   col *= 1.0 - 0.45 * wet;
   // trail: packed dirt and gravel
   float tr = pathMask(p.xz) * (0.75 + 0.25 * r2);
-  col = mix(col, mix(vec3(0.11, 0.09, 0.07), vec3(0.16, 0.14, 0.11), r2), tr * smoothstep(0.6, 0.85, n.y));
+  col = mix(col, mix(vec3(0.11, 0.09, 0.07), vec3(0.16, 0.14, 0.11), r2), tr * smoothstep(0.6, 0.85, n.y) * (1.0 - beach));
   // the station apron: weathered concrete slabs
   float pad = smoothstep(0.85, 1.0, padMask(p.xz));
   if (pad > 0.0) {
@@ -550,6 +555,18 @@ vec3 terrainAlbedo(vec3 p, inout vec3 n, out float wet, float t) {
   }
   return col;
 }
+
+// the amber lamp over the station door: lights the apron and the bunker front
+const vec3 DOOR_LAMP = vec3(0.0, FL + 5.4, -122.2);
+vec3 doorLamp(vec3 p, vec3 n) {
+  vec3 dl = DOOR_LAMP - p;
+  float d2 = dot(dl, dl);
+  if (d2 > 1600.0) return vec3(0.0);
+  vec3 l = dl * inversesqrt(d2);
+  float cone = smoothstep(-0.2, 0.5, dot(-l, normalize(vec3(0.0, -0.8, 0.6))));
+  return vec3(1.0, 0.55, 0.15) * 14.0 * max(dot(n, l), 0.0) * cone / (d2 + 1.0);
+}
+
 
 vec3 shadeTerrain(vec3 p, vec3 n, float t, vec3 rd) {
   float wet;
@@ -586,7 +603,8 @@ vec3 shadeTerrain(vec3 p, vec3 n, float t, vec3 rd) {
   vec3 light = uSunE * dif / PI
              + uMoonE * mdif / PI
              + uSkyAmb * skyVis * ao
-             + uSunE * max(uSunDir.y, 0.0) * alb * bounce / PI * ao;
+             + uSunE * max(uSunDir.y, 0.0) * alb * bounce / PI * ao
+             + doorLamp(p, n) * ao;
   vec3 col = alb * light;
   // wet sand reflects the sky and the sun
   if (wet > 0.01) {
@@ -598,6 +616,7 @@ vec3 shadeTerrain(vec3 p, vec3 n, float t, vec3 rd) {
   }
   return col;
 }
+
 
 // --------------------------------------------------------------- water ----
 vec3 waterNormal(vec2 xz, float t) {
@@ -639,6 +658,8 @@ float bunkerSDF(vec3 p) {
   vec3 dq = p - vec3(0.0, FL + 2.45, -122.85);
   float frame = max(sdBox(dq, vec3(3.0, 2.85, 0.45)), -sdBox(dq, vec3(2.2, 2.25, 1.0)));
   b = min(b, frame);
+  // amber work lamp over the door
+  b = min(b, sdBox(p - vec3(0.0, FL + 5.55, -122.55), vec3(0.35, 0.09, 0.14)));
   return b;
 }
 float rockSDFst(vec3 p) {     // terrain inside the station box
@@ -697,7 +718,7 @@ float stationMap(vec3 p) {
 
 // material ids
 const int M_TERR = 1, M_CONC_EXT = 2, M_STEEL = 3, M_FLOOR = 4, M_CONC_INT = 5,
-          M_LAMP = 6, M_CORE = 7, M_SCREEN = 8, M_HAZARD = 9, M_PAINT = 10, M_GRATE = 11;
+          M_LAMP = 6, M_CORE = 7, M_SCREEN = 8, M_HAZARD = 9, M_PAINT = 10, M_GRATE = 11, M_AMBER = 12;
 
 int stationMat(vec3 p) {
   float rock = rockSDFst(p), bunk = bunkerSDF(p);
@@ -714,7 +735,7 @@ int stationMat(vec3 p) {
     if (rr < 1.12 && h.y > 0.6 && h.y < 9.4) return M_CORE;
     if (rr < 2.6) return M_STEEL;
     vec3 cq = p - vec3(0.0, FL, HALL_Z + 4.8);
-    if (abs(cq.x) < 0.7 && abs(cq.z) < 0.5 && h.y < 1.4) return dot(cq - vec3(0.0, 1.1, 0.0), normalize(vec3(0.0, 1.0, 0.9))) > -0.02 && abs(cq.x) < 0.55 ? M_SCREEN : M_STEEL;
+    if (abs(cq.x) < 0.7 && abs(cq.z) < 0.5 && h.y < 1.4) return dot(cq - vec3(0.0, 1.1, 0.0), normalize(vec3(0.0, 1.0, 0.9))) > -0.02 && abs(cq.x) < 0.5 && abs(cq.z - 0.05) < 0.2 ? M_SCREEN : M_STEEL;
     vec2 lp = polar(h.xz, 8.0, 0.0);
     if (h.y > 9.15 && h.y < 9.3 && abs(lp.x - 12.3) < 0.5) return M_LAMP;
     if (h.y > 9.0) return M_STEEL;
@@ -727,6 +748,7 @@ int stationMat(vec3 p) {
   }
   if (bunk < rock) {
     vec3 dq = p - vec3(0.0, FL + 2.45, -122.85);
+    if (sdBox(p - vec3(0.0, FL + 5.55, -122.55), vec3(0.36, 0.1, 0.15)) < 0.002) return p.y < FL + 5.47 ? M_AMBER : M_STEEL;
     if (sdBox(dq, vec3(3.05, 2.9, 0.5)) < 0.0) return M_HAZARD;
     return M_CONC_EXT;
   }
@@ -860,12 +882,15 @@ vec3 shadeStation(vec3 p, vec3 rd, float t) {
   } else if (mat == M_LAMP) {
     alb = vec3(0.1);
     emit = vec3(1.0, 0.94, 0.85) * 14.0;
+  } else if (mat == M_AMBER) {
+    alb = vec3(0.1);
+    emit = vec3(1.0, 0.55, 0.15) * 16.0;
   } else if (mat == M_SCREEN) {
     vec3 cq = p - vec3(0.0, FL, HALL_Z + 4.8);
     float lines = 0.7 + 0.3 * step(0.5, fract(cq.y * 60.0));
     float bar = step(cq.x * 0.5 + 0.5, uCore) ;
     alb = vec3(0.02);
-    emit = mix(vec3(0.1, 0.9, 0.5), vec3(1.0, 0.25, 0.05), uCore) * 2.5 * lines;
+    emit = mix(vec3(0.1, 0.9, 0.5), vec3(1.0, 0.12, 0.04), uCore) * 1.2 * lines;
     emit *= 0.6 + 0.4 * bar;
   } else { // M_CORE: hot glowing plasma behind glass
     float swirl = noise3(vec3(p.xz * 2.0, p.y * 1.3 - uTime * 3.0));
@@ -885,8 +910,7 @@ vec3 shadeStation(vec3 p, vec3 rd, float t) {
     float dif = max(dot(n, uSunDir), 0.0) * sh;
     float s = pow(max(dot(n, normalize(uSunDir + v)), 0.0), 50.0) * spec * sh;
     vec3 light = uSunE * (dif + s * 0.5) / PI + uMoonE * max(dot(n, uMoonDir), 0.0) / PI
-               + uSkyAmb * (0.55 + 0.45 * n.y) * ao;
-    // light from the core spilling out of the door
+               + uSkyAmb * (0.55 + 0.45 * n.y) * ao + doorLamp(p + n * 0.05, n) * ao;
     col += alb * light * (1.0 - io);
   }
   return col + emit;
@@ -1039,7 +1063,7 @@ vec3 shadeDrone(vec3 p, vec3 rd, int k, float mat) {
     float dif = max(dot(n, uSunDir), 0.0) * sh;
     float s = pow(max(dot(n, normalize(uSunDir + v)), 0.0), 60.0) * spec * sh;
     col += alb * (uSunE * (dif + s) / PI + uSkyAmb * (0.55 + 0.45 * n.y) * ao
-                  + uMoonE * max(dot(n, uMoonDir), 0.0) / PI) * (1.0 - io);
+                  + uMoonE * max(dot(n, uMoonDir), 0.0) / PI + doorLamp(p, n)) * (1.0 - io);
   }
   // the eye throws red light on the hull around it, the hit flash goes white
   col += vec3(1.0, 0.2, 0.05) * 0.4 * smoothstep(-0.1, -0.35, q.z) * smoothstep(0.3, 0.1, length(q.xy));
@@ -1175,21 +1199,38 @@ float segGlow(vec3 ro, vec3 rd, vec3 a, vec3 b, float tEnd, float r) {
   float rr = r * r + px * px;
   return exp(-d2 / rr) + 0.1 * rr / (d2 + rr);
 }
-vec3 effects(vec3 ro, vec3 rd, float tEnd) {
-  vec3 col = vec3(0.0);
+vec3 effects(vec3 ro, vec3 rd, float tEnd, vec3 col) {
   float tc;
   // enemy energy bolts
   for (int k = 0; k < ${MAX_BOLTS}; k++) {
     if (uBolt[k].w < 0.5) continue;
     col += vec3(1.0, 0.25, 0.06) * 40.0 * glowAt(ro, rd, uBolt[k].xyz, tEnd, 0.07, tc);
   }
-  // exploding drones: a fireball that cools to smoke
+  // exploding drones: a turbulent fireball that cools into a puff of smoke
   for (int k = 0; k < ${MAX_DRONES}; k++) {
     float x = uDroneB[k].w;
     if (x <= 0.0) continue;
-    float g = glowAt(ro, rd, uDrone[k].xyz, tEnd, 0.3 + 1.6 * x, tc);
-    vec3 fire = mix(vec3(1.0, 0.85, 0.6), vec3(1.0, 0.3, 0.05), x) * (1.0 - x) * (1.0 - x);
-    col += fire * 30.0 * g;
+    vec3 c = uDrone[k].xyz;
+    float R = 0.5 + 2.4 * sqrt(x);
+    vec2 sh = sphereHit(ro, rd, c, R * 1.3);
+    if (sh.y < 0.0 || sh.x > tEnd) continue;
+    // a few samples through the ball
+    float fire = 0.0, smoke = 0.0;
+    float t0 = max(sh.x, 0.0), t1 = min(sh.y, tEnd);
+    for (int i = 0; i < 6; i++) {
+      float t = mix(t0, t1, (float(i) + 0.5) / 6.0);
+      vec3 q = ro + rd * t - c;
+      float n = noise3(q * (2.2 / R) + float(k) * 7.0 + vec3(0.0, -uTime * 2.0, 0.0)) + 0.5 * noise3(q * (5.0 / R) + 3.0);
+      float dens = smoothstep(R, R * 0.25, length(q) + (n - 0.75) * R * 0.7) * (t1 - t0) / 6.0;
+      fire += dens * (1.0 - smoothstep(0.0, R * 0.9, length(q)));
+      smoke += dens;
+    }
+    float heat = (1.0 - x) * (1.0 - x);
+    vec3 fcol = mix(vec3(1.0, 0.6, 0.25), vec3(1.0, 0.22, 0.03), sqrt(x));
+    float sm = clamp(smoke * 0.9 * smoothstep(0.15, 0.6, x) / R, 0.0, 0.85);
+    vec3 smokeL = (uSunE * max(uSunDir.y, 0.0) / PI + uSkyAmb) * 0.05 * (1.0 - indoorness(c)) + vec3(0.02) * indoorness(c);
+    col = mix(col, smokeL, sm);
+    col += fcol * 9.0 * heat * fire / R;
   }
   // our shot: a cyan beam and a spark where it hits
   if (uTracerA.w > 0.0) {
@@ -1309,7 +1350,7 @@ vec3 renderScene(vec3 ro, vec3 rd) {
     atmosphere(ro.y, rd, tEnd, 12, scat, trans);
     col = col * trans + scat + moonSky(rd) * (1.0 - trans.z);
   }
-  return col + effects(ro, rd, tEnd);
+  return effects(ro, rd, tEnd, col);
 }
 
 void main() {

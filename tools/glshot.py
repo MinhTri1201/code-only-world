@@ -53,5 +53,5 @@ for line in sys.stdin:
     data = fbo.read(components=3)
     dt = time.time() - t0
     Image.frombytes('RGB', (w, h), data).transpose(Image.FLIP_TOP_BOTTOM).save(job['out'])
-    print(json.dumps({'ok': True, 'out': job['out'], 'seconds': round(dt, 1)}), flush=True)
+    print(json.dumps({'ok': True, 'out': job['out'], 'seconds': round(dt, 3)}), flush=True)
     fbo.release()

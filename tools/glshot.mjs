@@ -26,7 +26,10 @@ export const PRESETS = {
   island_drone: 't=16.3&cam=1,1.7,-90,0.05,0.1&fire=1',
   island_corridor: 't=16.3&cam=0.5,1.7,-130,0.0,0.0',
   island_hall: 't=16.3&cam=0,1.7,-168,0.0,0.08',
+  island_hall_inside: 't=16.3&cam=-3,1.7,-174,-0.35,0.12&fire=1',
+  island_night: 't=21.5&cam=8,1.7,-78,0.15,0.12',
   island_cliffs: 't=16.3&cam=-40,30,-40,0.35,0.25&gun=0',
+  island_boom: 't=16.3&cam=3,1.7,-97,-0.3,0.25&boom=3',
 };
 
 export function shotJob(query, out) {
@@ -41,6 +44,8 @@ export function shotJob(query, out) {
     Object.assign(cam, { x, z, yaw: yaw || 0, pitch: pitch || 0, y: Math.max(f, 0) + (isNaN(y) ? 1.7 : y) });
   }
   game.gun.visible = q.get('gun') !== '0';
+  if (q.has('boom')) { const d = game.drones[+q.get('boom')]; d.alive = false; d.explode = +(q.get('boomt') || 0.35); }
+  if (q.get('core') === '0') game.coreOn = false;
   if (q.get('fire') === '1') {
     Object.assign(game.player, cam);
     game.gun.recoil = 0.6; game.gun.flash = 0.8; game.tracer.fade = 0.9;

@@ -2,12 +2,34 @@
 // plus the station's walkable floor plan. If terrain() in the shader
 // changes, change it here too.
 
-import { noised } from '../terrain.js';
 import { ISLAND, STATION } from './config.js';
 
 const f = Math.fround;
 const ss = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
 const mix = (a, b, t) => a + (b - a) * t;
+
+// Integer lattice hash, same bits as hash12() in shader.js.
+function hash12(px, py) {
+  const qx = (px + 32768) >>> 0, qy = (py + 32768) >>> 0;
+  let h = (Math.imul(qx, 1597334677) ^ Math.imul(qy, 3812015801 | 0)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 2246822519 | 0) >>> 0;
+  h = (h ^ (h >>> 13)) >>> 0;
+  return (h >>> 8) * (2 / 16777216) - 1;
+}
+
+// Value noise with analytic derivatives: [value, d/dx, d/dy] (as noised()).
+export function noised(x, y) {
+  const px = Math.floor(x), py = Math.floor(y);
+  const wx = f(x - px), wy = f(y - py);
+  const ux = wx * wx * wx * (wx * (wx * 6 - 15) + 10);
+  const uy = wy * wy * wy * (wy * (wy * 6 - 15) + 10);
+  const dux = 30 * wx * wx * (wx * (wx - 2) + 1);
+  const duy = 30 * wy * wy * (wy * (wy - 2) + 1);
+  const a = hash12(px, py), b = hash12(px + 1, py);
+  const c = hash12(px, py + 1), d = hash12(px + 1, py + 1);
+  const k0 = a, k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+  return [k0 + k1 * ux + k2 * uy + k4 * ux * uy, dux * (k1 + k4 * uy), duy * (k2 + k4 * ux)];
+}
 
 export const FL = ISLAND.padH;          // station floor height
 export const HALL_Z = ISLAND.hallZ;
@@ -20,12 +42,17 @@ export function padMask(x, z) {
 }
 
 export function terrainHeight(x, z, octaves = 9) {
-  const w = 0.13 * noised(f(x * 0.0045) + 3.1, f(z * 0.0045) + 7.7)[0]
-          + 0.06 * noised(f(x * 0.013) + 1.3, f(z * 0.013) + 2.9)[0];
-  const r = Math.hypot(x / ISLAND.radius[0], z / ISLAND.radius[1]) + w;
-  const land = 1 - r;
-  const north = ss(0, -250, z);
-  const shore = ss(-mix(0.30, 0.10, north), mix(0.06, 0.02, north), land);
+  // (the GPU works in 32-bit floats: round like it where small errors grow)
+  x = f(x); z = f(z);
+  const w = f(f(0.13) * noised(f(f(x * f(0.0045)) + f(3.1)), f(f(z * f(0.0045)) + f(7.7)))[0]
+          + f(0.06) * noised(f(f(x * f(0.013)) + f(1.3)), f(f(z * f(0.013)) + f(2.9)))[0]);
+  const r0 = f(Math.hypot(f(x / ISLAND.radius[0]), f(z / ISLAND.radius[1])));
+  let shore = 1;
+  if (r0 > 0.75) {
+    const land = f(1 - f(r0 + w));
+    const north = ss(0, -250, z);
+    shore = ss(-mix(0.30, 0.10, north), mix(0.06, 0.02, north), land);
+  }
   const pad = padMask(x, z);
   const rise = mix(2.2 + 24 * ss(240, -90, z), ISLAND.padH, pad);
   const zc = -128 + 9 * noised(f(x * 0.012), 4)[0] * ss(12, 45, Math.abs(x));
@@ -44,6 +71,7 @@ export function terrainHeight(x, z, octaves = 9) {
   }
   const detAmp = mix(0.8, 9, ss(2.5, 14, rise + cliff)) * (1 - pad);
   const hl = rise + cliff + detAmp * a;
+  if (shore >= 1) return hl;
   const sea = -26 + 5 * noised(f(x * 0.006), f(z * 0.006))[0];
   return mix(sea, hl, shore);
 }

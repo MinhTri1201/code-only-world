@@ -5,6 +5,9 @@
 //   npm run shot                    -> all presets below
 //   npm run shot -- "t=7&cam=0,3,0,1.2,0.05" morning   -> one custom view
 //
+// Without a working browser (cloud sessions): node tools/glshot.mjs renders the
+// island level with Mesa's software OpenGL instead (see that file).
+//
 // URL params: t=hour of day, cam=x,heightAboveGround,z,yaw,pitch, exp=exposure, q=res scale
 import { chromium } from 'playwright';
 import { mkdir } from 'node:fs/promises';
@@ -21,6 +24,10 @@ const PRESETS = {
   moonlit: 't=23&cam=0,120,0,-2.6,-0.12',
   forest: 't=10&cam=0,20,0,2.2,-0.08',
   dusk: 't=18.05&cam=0,8,0,-1.2,0.12',
+  // the Saltglass Key level (names starting with island_ load /island/)
+  island_beach: 't=16.3',
+  island_station: 't=16.3&cam=3,1.7,-97,-0.3,0.25',
+  island_hall: 't=16.3&cam=-3,1.7,-174,-0.35,0.12',
 };
 
 const [, , customQuery, customName] = process.argv;
@@ -38,7 +45,8 @@ page.on('pageerror', (e) => console.log('[page error]', e.message));
 
 let failed = false;
 for (const [name, query] of Object.entries(views)) {
-  const url = `http://localhost:${port}/?shot=1&q=1&${query}`;
+  const dir = name.startsWith('island_') ? 'island/' : '';
+  const url = `http://localhost:${port}/${dir}?shot=1&q=1&${query}`;
   const t0 = Date.now();
   await page.goto(url);
   try {

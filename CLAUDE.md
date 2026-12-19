@@ -38,6 +38,8 @@ every change must be verifiable headlessly — see "Seeing your work" below.
 | `src/config.js` | shared constants |
 | `tools/serve.mjs` | zero-dependency static server |
 | `tools/screenshot.mjs` | headless renders to `shots/` |
+| `island/index.html`, `src/island/` | Saltglass Key FPS test level: `shader.js` (one fragment shader; sky shared via `SKY_GLSL` from `src/shaders.js`), `world.js` (JS mirror of the island terrain + station floor plan + collision), `game.js` (player, drones, shots; no DOM), `view.js` (per-frame uniforms, shared with glshot), `main.js` (page) |
+| `tools/glshot.mjs` + `glshot.py` | headless renders of the island with Mesa llvmpipe (real OpenGL on the CPU) when no browser can run WebGL |
 
 ## Seeing your work (do this after every visual change)
 
@@ -57,6 +59,22 @@ noon, 18 sunset), `cam=x,heightAboveGround,z,yaw,pitch`, `exp` exposure
 multiplier, `q` fixed resolution scale, `shot` deterministic still frame.
 
 Run locally with `npm run dev` → http://localhost:8080.
+
+If Playwright's Chromium can't be downloaded or can't run WebGL (common in
+cloud sessions), render the island level with real OpenGL on the CPU:
+
+```bash
+Xvfb :99 -screen 0 1280x720x24 &   # once; any X display works
+export DISPLAY=:99
+python3 -m pip install moderngl pillow   # once
+node tools/glshot.mjs                    # presets -> shots/island_*.png
+node tools/glshot.mjs "t=9&cam=0,1.7,250,0,0&w=640&h=360" my_view
+```
+
+It compiles the same GLSL (ES 3.00 rewritten to GLSL 3.30) and uses the same
+uniforms as the page (`src/island/view.js`). Timings are CPU timings, not fps.
+Keep `src/island/world.js` `terrainHeight()` in sync with the shader's
+`terrain()` (rule 4 applies to the island too).
 
 ## Shipping
 

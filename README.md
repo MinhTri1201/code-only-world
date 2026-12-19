@@ -46,6 +46,33 @@ shader.
   pines and broadleaf trees with trunks and shadows; further away their
   crowns are painted on the ground; far away it is just a forest tint.
 
+## Saltglass Key (test level)
+
+An original sci-fi FPS test level at `/island/`, to see how far "code only"
+goes for a shooter level, outside and inside. Same rules: no models, no
+textures, no images.
+
+> The Meridian Array was built to push storms away from the coast. Three
+> weeks after it was shut down, it switched itself back on and started
+> pulling them in. Its repair drones, the Shrikes, now guard the station.
+> You kept this place running for six years. Get inside the cliff and turn
+> the core off.
+
+- **Island:** black-sand beach with surf, a trail up through a pine forest
+  with boulders, 40 m basalt-column cliffs with antenna masts on top.
+- **Station:** a concrete bunker at the foot of the cliff, a corridor into
+  the rock and a domed hall with the glowing storm core, a catwalk and a
+  console. Lit by its own lamps, the core and daylight from the door.
+- **Game:** WASD + mouse, click to fire a rail carbine, six Shrike drones
+  that hover, strafe and shoot energy bolts, health that recovers when you
+  stay out of fire, hold E at the console to win, R to restart.
+- **Code:** `src/island/` (shader, JS terrain/collision mirror, game rules).
+  The sky, clouds, stars and moon are shared with the open world.
+- **Honest limits:** hard-edged machines (bunker, drones, the gun) work well
+  as distance functions; up close the drones and the gun look clean and
+  stylised, not like scanned models. People and animals would look
+  abstract, which is why the enemies are drones.
+
 ## Working on it from a Claude cloud session
 
 Just describe what you want. `CLAUDE.md` tells Claude the rules (code only, no
@@ -66,3 +93,7 @@ npm run dev        # http://localhost:8080
 npm install && npx playwright install chromium
 npm run shot       # headless screenshots -> shots/
 ```
+
+No browser that can run WebGL (cloud sessions)? `tools/glshot.mjs` renders the
+island level with Mesa's software OpenGL: `Xvfb :99 & export DISPLAY=:99`,
+`pip install moderngl pillow`, then `node tools/glshot.mjs`.
