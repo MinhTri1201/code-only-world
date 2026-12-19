@@ -49,7 +49,7 @@ gl.useProgram(prog);
 gl.bindVertexArray(gl.createVertexArray());
 
 const U = {};
-for (const n of ['uRes', 'uTime', 'uCamPos', 'uCamRot', 'uTanHalfFov', 'uSunDir', 'uSunE', 'uSkyAmb', 'uExposure', 'uSunECloud'])
+for (const n of ['uRes', 'uTime', 'uCamPos', 'uCamRot', 'uTanHalfFov', 'uSunDir', 'uSunE', 'uSkyAmb', 'uExposure', 'uSunECloud', 'uMoonDir', 'uMoonE', 'uNight', 'uStarAngle'])
   U[n] = gl.getUniformLocation(prog, n);
 
 // ---------------------------------------------------------------- state ----
@@ -160,6 +160,10 @@ function render(time) {
   gl.uniform3fv(U.uSunE, cachedSun.sunE);
   gl.uniform3fv(U.uSkyAmb, cachedSun.amb);
   gl.uniform3fv(U.uSunECloud, cachedSun.sunECloud);
+  gl.uniform3fv(U.uMoonDir, cachedSun.moon);
+  gl.uniform3fv(U.uMoonE, cachedSun.moonE);
+  gl.uniform1f(U.uNight, cachedSun.night);
+  gl.uniform1f(U.uStarAngle, cachedSun.starAngle);
   gl.uniform1f(U.uExposure, exposure * cachedSun.autoExp);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }

@@ -1,7 +1,7 @@
 // JS mirror of the shader's atmosphere, run once per frame on the CPU to get
 // the sunlight colour and sky ambient light (the same for every pixel).
 
-import { ATMO, CLOUDS } from './config.js';
+import { ATMO, CLOUDS, MOON } from './config.js';
 
 const { earthRadius: RE, atmoRadius: RA, betaR, betaM, hR, hM, sunIntensity } = ATMO;
 
@@ -94,10 +94,27 @@ export function sunDirection(hours) {
   return [x / l, y / l, z / l];
 }
 
+// The (full) moon sits opposite the sun, on a slightly different path.
+export function moonDirection(hours) {
+  const a = ((hours + 12.5 - 6) / 24) * Math.PI * 2;
+  const x = Math.cos(a), y = Math.sin(a) * 0.92, z = 0.22;
+  const l = Math.hypot(x, y, z);
+  return [x / l, y / l, z / l];
+}
+
 // Everything the shader needs about light for one frame, plus auto exposure.
 export function frameLighting(hours, eyeY) {
   const sun = sunDirection(hours);
   const sunE = sunIrradiance(eyeY, sun), amb = skyAmbient(eyeY, sun);
+  // Night: 0 by day, 1 once the sun is ~10 degrees below the horizon.
+  const ss = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+  const night = ss(0.0, -0.17, sun[1]);
+  const moon = moonDirection(hours);
+  // moonlight is reddened/dimmed by the air like sunlight (0 below the horizon)
+  const mT = sunIrradiance(eyeY, moon).map((v) => v / ATMO.sunIntensity);
+  const moonE = MOON.tint.map((c, k) => MOON.intensity * c * mT[k] * night);
+  // light from the moonlit sky (blue), so shadows are not pitch black
+  for (let k = 0; k < 3; k++) amb[k] += moonE[k] * 0.07;
   // Clouds sit ~2 km up: their sunlight is redder at dusk and lasts after the
   // ground is already in shadow (that is what makes pink sunset clouds).
   const sunECloud = sunIrradiance(CLOUDS.bottom + 400, sun);
@@ -105,8 +122,11 @@ export function frameLighting(hours, eyeY) {
   const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
   // At dusk the sky and sunlit clouds are the brightest thing in view, so a
   // camera exposes for them (otherwise sunset clouds blow out to white).
-  const groundLum = (lum(sunE) * Math.max(sun[1], 0)) / Math.PI + lum(amb);
+  const groundLum = (lum(sunE) * Math.max(sun[1], 0) + lum(moonE) * Math.max(moon[1], 0)) / Math.PI + lum(amb);
   const sceneLum = Math.max(groundLum, 0.1 * lum(sunECloud));
-  const autoExp = Math.min(25, 0.8 * Math.pow(1.8 / Math.max(sceneLum, 1e-4), 0.6));
-  return { sun, sunE, amb, sunECloud, autoExp };
+  // the eye never fully adapts to moonlight: night stays darker than day
+  const autoExp = Math.min(25, 0.8 * Math.pow(1.8 / Math.max(sceneLum, 1e-4), 0.6)) * (1 - 0.42 * night);
+  // the starry sky turns with the sun (around the same axis)
+  const starAngle = (hours / 24) * Math.PI * 2;
+  return { sun, sunE, amb, sunECloud, autoExp, moon, moonE, night, starAngle };
 }

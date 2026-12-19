@@ -2,7 +2,7 @@
 // Every pixel casts a ray, finds the procedural terrain or ocean, lights it
 // with a physically based sun + sky, and adds aerial perspective.
 
-import { WORLD, ATMO, CLOUDS, glf, glv3 } from './config.js';
+import { WORLD, ATMO, CLOUDS, MOON, glf, glv3 } from './config.js';
 
 export const VERT = /* glsl */ `#version 300 es
 void main() {
@@ -25,6 +25,10 @@ uniform vec3  uSunE;        // sunlight reaching the ground (CPU, atmosphere.js)
 uniform vec3  uSkyAmb;      // sky ambient light (CPU, atmosphere.js)
 uniform float uExposure;
 uniform vec3  uSunECloud;   // sunlight at cloud height (stays on after ground sunset)
+uniform vec3  uMoonDir;
+uniform vec3  uMoonE;       // moonlight reaching the ground (0 by day)
+uniform float uNight;       // 0 day .. 1 full night (star visibility)
+uniform float uStarAngle;   // rotation of the starry sky
 
 #define PI 3.14159265359
 const float WATER_LEVEL = ${glf(WORLD.waterLevel)};
@@ -48,6 +52,9 @@ const float CL_MAX  = ${glf(CLOUDS.maxDist)};
 const float CL_COV  = ${glf(CLOUDS.coverage)};
 const float CL_EXT  = ${glf(CLOUDS.extinction)};
 const vec2  CL_WIND = vec2(${glf(CLOUDS.wind[0])}, ${glf(CLOUDS.wind[1])});
+
+const float MOON_R  = ${glf(MOON.radius)};
+const vec3  MOON_TINT = ${glv3(MOON.tint)};
 
 // ---------------------------------------------------------------- noise ----
 // Must match terrain.js exactly (that is what you walk on).
@@ -279,21 +286,24 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, vec3 hazeCol) {
 
   // Coarse steps through empty air; when the smooth shape says "cloud",
   // step back and walk through it with short steps (detail where it shows).
-  float dtc = clamp((t1 - t0) / 20.0, 60.0, 600.0);
+  float dtc = clamp((t1 - t0) / 30.0, 50.0, 260.0);
   
-  // interleaved gradient noise: an even, low-sparkle per-pixel offset
-  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588 * floor(fract(uTime) * 61.0), vec2(0.06711056, 0.00583715))));
+  // per-pixel random start (changes every frame, so it averages out in motion)
+  float jitter = hash13(vec3(gl_FragCoord.xy, 17.0 + floor(fract(uTime) * 61.0)));
   float t = t0 + dtc * jitter;
   bool fine = false;
   float missLen = 0.0, tDone = t0; // tDone: already walked finely up to here
 
-  float nu = dot(rd, uSunDir);
+  // lit by the sun, or by the moon once the sun has left the clouds
+  bool byMoon = uSunECloud.x < 1e-3;
+  vec3 lDir = byMoon ? uMoonDir : uSunDir;
+  vec3 sunL = byMoon ? uMoonE : uSunECloud;
+  float nu = dot(rd, lDir);
   float phase = mix(hgPhase(nu, 0.72), hgPhase(nu, -0.2), 0.35);
   float phase2 = mix(hgPhase(nu, 0.36), hgPhase(nu, -0.1), 0.35);
-  vec3 sunL = uSunECloud;
   vec3 col = vec3(0.0);
   float T = 1.0;
-  for (int i = 0; i < 56; i++) {
+  for (int i = 0; i < 80; i++) {
     if (t > t1) break;
     vec3 p = ro + rd * t;
     if (!fine) {
@@ -312,9 +322,9 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, vec3 hazeCol) {
       missLen = 0.0;
       // optical depth towards the sun, 3 widening steps
       float od = 0.0;
-      if (sunL.x > 1e-3) {
-        od = cloudDensity(p + uSunDir * 90.0, 1) * 160.0
-           + cloudBase(p + uSunDir * 420.0, false) * 0.6 * 520.0;
+      if (sunL.x > 1e-4) {
+        od = cloudDensity(p + lDir * 90.0, 1) * 160.0
+           + cloudBase(p + lDir * 420.0, false) * 0.6 * 520.0;
         od *= CL_EXT;
       }
       // two scattering "octaves" fake the bright multiple scattering of clouds
@@ -336,6 +346,78 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, vec3 hazeCol) {
     t += dtf;
   }
   return vec4(col, T);
+}
+
+// ----------------------------------------------------------- night sky ----
+// Stars: a jittered point per cell of a 3D grid, read on the unit sphere.
+// Two layers (few bright, many faint), sizes kept to about one pixel.
+vec3 starLayer(vec3 d, float scale, float density, float bright, float px) {
+  vec3 q = d * scale;
+  vec3 c = floor(q);
+  float h = hash13(c + 17.3);
+  if (h > density) return vec3(0.0);
+  vec3 j = vec3(hash13(c + 3.1), hash13(c + 7.7), hash13(c + 11.9));
+  vec3 sd = normalize((c + 0.25 + 0.5 * j) / scale);
+  float ang = length(cross(d, sd));
+  float r = h / density;                       // 0..1, used for brightness/colour
+  float b = bright * pow(1.0 - r, 3.0) + bright * 0.06;
+  // colour temperature: a few red/orange giants, many white, some blue
+  vec3 tint = mix(vec3(1.0, 0.72, 0.5), vec3(0.75, 0.85, 1.0), hash13(c + 5.5));
+  tint = mix(tint, vec3(1.0), 0.45);
+  float tw = 0.75 + 0.25 * sin(uTime * (3.0 + 4.0 * j.x) + 40.0 * j.y); // twinkle
+  return tint * b * tw * exp(-ang * ang / (px * px * 0.45));
+}
+
+vec3 nightSky(vec3 rd) {
+  float px = 2.0 * uTanHalfFov / uRes.y;     // one pixel in radians
+  // turn the sky with the time of day (around the axis the sun circles)
+  float ca = cos(uStarAngle), sa = sin(uStarAngle);
+  vec3 d = vec3(ca * rd.x + sa * rd.y, -sa * rd.x + ca * rd.y, rd.z);
+  vec3 col = starLayer(d, 90.0, 0.012, 0.55, px) + starLayer(d, 210.0, 0.03, 0.06, px);
+  // Milky Way: a faint, patchy band with darker dust lanes
+  vec3 mwN = normalize(vec3(0.25, 0.42, 0.87));
+  float band = exp(-pow(dot(d, mwN), 2.0) / 0.045);
+  if (band > 0.01) {
+    float n = 0.5 + 0.5 * (0.6 * noise3(d * 9.0) + 0.4 * noise3(d * 23.0));
+    float dust = smoothstep(0.35, 0.75, noise3(d * 14.0 + 4.0)) * exp(-pow(dot(d, mwN), 2.0) / 0.006);
+    col += vec3(0.85, 0.82, 0.95) * band * n * (1.0 - 0.7 * dust) * 0.0042;
+    // faint unresolved stars along the band
+    col += starLayer(d, 420.0, 0.08 * band, 0.02, px);
+  }
+  return col;
+}
+
+// Moon disk with darker "seas" and a soft glow in the air around it.
+vec3 moonDisk(vec3 rd, vec3 trans) {
+  float c = dot(rd, uMoonDir);
+  if (c < 0.9) return vec3(0.0);
+  vec3 u = normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0)));
+  vec3 v = cross(u, uMoonDir);
+  vec2 l = vec2(dot(rd, u), dot(rd, v)) / MOON_R;
+  float r = length(l);
+  float px = 2.0 * uTanHalfFov / uRes.y / MOON_R;
+  float disk = 1.0 - smoothstep(1.0 - px, 1.0 + px, r);
+  vec3 col = vec3(0.0);
+  if (disk > 0.0) {
+    float maria = smoothstep(0.05, 0.45, 0.5 + 0.5 * (0.7 * noised(l * 1.3 + 4.2).x + 0.3 * noised(l * 3.1 + 1.7).x));
+    float craters = 0.9 + 0.1 * noised(l * 9.0).x;
+    float limb = 0.85 + 0.15 * sqrt(max(1.0 - r * r, 0.0));
+    float albedo = mix(1.0, 0.62, maria) * craters * limb;
+    // pale by day, a bright white disk at night
+    col = MOON_TINT * mix(1.4, 40.0, uNight) * albedo * disk;
+  }
+  // glow from moonlight scattered by the air (only matters at night)
+  float g = max(c, 0.0);
+  col += uMoonE * (2.5 * pow(g, 4000.0) + 0.06 * pow(g, 60.0));
+  return col * trans;
+}
+
+// Moonlit sky: same blue scattering as by day, just very dim, brighter low
+// down and around the moon. Cheap stand-in for a second atmosphere march.
+vec3 moonSky(vec3 rd) {
+  float mu = max(rd.y, 0.0);
+  float c = max(dot(rd, uMoonDir), 0.0);
+  return uMoonE * vec3(0.35, 0.55, 1.0) * 0.028 * (0.55 + 0.9 * pow(1.0 - mu, 3.0) + 0.6 * c * c);
 }
 
 // Soft shadow of the clouds on a point of the ground. Uses the smooth shape
@@ -374,13 +456,17 @@ vec3 terrainAlbedo(vec3 p, vec3 n) {
 vec3 shadeTerrain(vec3 p, vec3 n, float t) {
   vec3 alb = terrainAlbedo(p, n);
   float dif = max(dot(n, uSunDir), 0.0);
-  if (dif > 0.0) dif *= softShadow(p + n * 0.3, uSunDir) * cloudShadow(p);
+  if (dif > 0.0 && uSunE.x > 1e-4) dif *= softShadow(p + n * 0.3, uSunDir) * cloudShadow(p);
+  // moonlight (only at night, when the sun needs no shadow ray)
+  float mdif = max(dot(n, uMoonDir), 0.0);
+  if (mdif > 0.0 && uMoonE.x > 1e-4) mdif *= softShadow(p + n * 0.3, uMoonDir);
   float skyVis = 0.5 + 0.5 * n.y;
   // cheap ambient occlusion: valleys are darker than ridges
   float ao = clamp(0.55 + (p.y - terrain(p.xz + n.xz * 6.0, 6)) * 0.08, 0.3, 1.0);
   vec3 bounceDir = normalize(vec3(-uSunDir.x, 0.0, -uSunDir.z));
   float bounce = max(dot(n, bounceDir), 0.0) * 0.15;
   vec3 light = uSunE * dif / PI
+             + uMoonE * mdif / PI
              + uSkyAmb * skyVis * ao
              + uSunE * max(uSunDir.y, 0.0) * alb * bounce / PI * ao;
   return alb * light;
@@ -424,6 +510,8 @@ void main() {
     rr.y = abs(rr.y);
     vec3 refl = skyColor(p, rr, 8);
     float spec = pow(max(dot(rr, uSunDir), 0.0), 900.0) * 60.0;
+    float mspec = pow(max(dot(rr, uMoonDir), 0.0), 700.0) * 60.0;
+    refl += moonSky(rr);
     vec3 deep = vec3(0.004, 0.018, 0.024) * (uSunE * max(uSunDir.y, 0.0) / PI + uSkyAmb);
     vec3 under = deep;
     if (t > 0.0) {
@@ -432,7 +520,7 @@ void main() {
       vec3 absorb = exp(-(t - tw) * vec3(0.45, 0.09, 0.06));
       under = shadeTerrain(pt, nt, t) * absorb + deep * (1.0 - absorb);
     }
-    col = mix(under, refl, fres) + uSunE * spec * fres * cloudShadow(p);
+    col = mix(under, refl, fres) + (uSunE * spec * cloudShadow(p) + uMoonE * mspec) * fres;
     tEnd = tw;
   } else if (t > 0.0) {
     // --- land
@@ -449,7 +537,10 @@ void main() {
     float disk = smoothstep(0.99996, 0.99999, sunCos);
     col = scat + trans * SUN_I * 4000.0 * disk;
     col += vec3(0.0006, 0.0009, 0.0018); // faint night-sky glow
-    vec4 cl = marchClouds(ro, rd, 1e9, scat);
+    vec3 msky = moonSky(rd);
+    col += msky + moonDisk(rd, trans);
+    if (uNight > 0.0) col += nightSky(rd) * trans * uNight * uNight; // stars come out late
+    vec4 cl = marchClouds(ro, rd, 1e9, scat + msky);
     col = col * cl.w + cl.xyz;
   }
 
@@ -457,13 +548,17 @@ void main() {
     // aerial perspective: light scattered between the eye and the surface
     vec3 scat, trans;
     atmosphere(ro.y, rd, tEnd, 12, scat, trans);
-    col = col * trans + scat;
+    col = col * trans + scat + moonSky(rd) * (1.0 - trans.z);
     // clouds between the eye and the ground (only when flying near/above them)
     if (ro.y > CL_BOT - 50.0) {
       vec4 cl = marchClouds(ro, rd, tEnd, skyColor(ro, vec3(rd.x, abs(rd.y), rd.z), 8));
       col = col * cl.w + cl.xyz;
     }
   }
+
+  // night vision (rods): colours fade and shift to blue in moonlight
+  float lumN = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(col, lumN * vec3(0.5, 0.74, 1.3), 0.5 * uNight);
 
   col = acesFilm(col * uExposure);
   col = pow(col, vec3(1.0 / 2.2));

@@ -32,6 +32,14 @@ export const CLOUDS = {
   wind: [7.0, 2.5],      // m/s
 };
 
+// Full moon. Real moonlight is ~400 000x dimmer than sunlight; like the eye
+// at night (and film "day for night"), it is boosted and tinted blue.
+export const MOON = {
+  intensity: 0.42,              // irradiance at the zenith (sun is ~20)
+  tint: [0.58, 0.72, 1.0],      // bluish, as night vision sees it
+  radius: 0.0095,               // angular radius in radians (~2x real)
+};
+
 // Format a JS number as a GLSL float literal.
 export const glf = (v) => {
   const s = String(v);
