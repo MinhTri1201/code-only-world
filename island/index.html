@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Saltglass Key · code-only test level</title>
+  <style>
+    [hidden] { display: none !important; }
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    #hud { position: fixed; top: 10px; left: 12px; margin: 0; font: 12px/1.45 ui-monospace, Consolas, monospace;
+      color: #fff; text-shadow: 0 1px 2px #000a; white-space: pre; pointer-events: none; }
+    #game-ui { position: fixed; inset: 0; pointer-events: none; font: 14px/1.4 system-ui, sans-serif; color: #e8f6ff; text-shadow: 0 1px 3px #000; }
+    #crosshair { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; }
+    #crosshair::before, #crosshair::after { content: ''; position: absolute; background: #dff6ffcc; box-shadow: 0 0 2px #000; }
+    #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; clip-path: polygon(0 0,100% 0,100% 35%,0 35%,0 65%,100% 65%,100% 100%,0 100%); }
+    #crosshair::after { top: 8px; left: 0; height: 2px; width: 18px; clip-path: polygon(0 0,35% 0,35% 100%,0 100%,0 0,65% 0,100% 0,100% 100%,65% 100%); }
+    #hitmarker { position: absolute; left: 50%; top: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; opacity: 0;
+      background: linear-gradient(45deg, transparent 46%, #fff 46%, #fff 54%, transparent 54%), linear-gradient(-45deg, transparent 46%, #fff 46%, #fff 54%, transparent 54%);
+      clip-path: polygon(0 0,35% 0,50% 35%,65% 0,100% 0,100% 35%,65% 50%,100% 65%,100% 100%,65% 100%,50% 65%,35% 100%,0 100%,0 65%,35% 50%,0 35%); }
+    #objective { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); background: #0006; padding: 6px 14px; border-radius: 6px; white-space: nowrap; }
+    #health { position: absolute; left: 24px; bottom: 24px; width: 220px; }
+    #health small { letter-spacing: 0.15em; opacity: 0.8; }
+    #health-bar { height: 8px; background: #fff3; border-radius: 4px; overflow: hidden; margin-top: 4px; }
+    #health-fill { height: 100%; width: 100%; background: #9fe3ff; transition: width 0.15s; }
+    #prompt { position: absolute; left: 50%; top: 60%; transform: translateX(-50%); background: #0008; padding: 6px 12px; border-radius: 6px; }
+    #progress { position: absolute; left: 50%; top: calc(60% + 40px); transform: translateX(-50%); width: 240px; height: 6px; background: #fff3; border-radius: 3px; overflow: hidden; }
+    #progress-fill { height: 100%; width: 0; background: #9fe3ff; }
+    #hurt { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 45%, #c0100088 100%); }
+    #end { position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); text-align: center; background: #000a; padding: 18px 28px; border-radius: 10px; font-size: 16px; }
+    #end b { font-size: 24px; }
+    #overlay { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; font: 15px/1.55 system-ui, sans-serif; color: #fff; text-shadow: 0 1px 3px #000; }
+    #overlay div { background: #000b; padding: 20px 26px; border-radius: 10px; max-width: 560px; text-align: center; }
+    #overlay h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: 0.08em; }
+    #overlay p { margin: 8px 0; }
+    .touchbtn { position: fixed; right: 22px; width: 76px; height: 76px; border-radius: 50%; border: 2px solid #fff8; background: #fff2;
+      color: #fff; font: 600 14px system-ui; display: grid; place-items: center; touch-action: none; user-select: none; }
+    #fire { bottom: 110px; } #use { bottom: 24px; width: 60px; height: 60px; right: 30px; }
+    #error { position: fixed; inset: 20px; margin: 0; padding: 16px; overflow: auto; background: #200; color: #f88; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <pre id="hud" hidden></pre>
+  <div id="game-ui" hidden>
+    <div id="crosshair"></div><div id="hitmarker"></div>
+    <div id="objective"></div>
+    <div id="health"><small>SUIT INTEGRITY</small><div id="health-bar"><div id="health-fill"></div></div></div>
+    <div id="prompt" hidden></div>
+    <div id="progress" hidden><div id="progress-fill"></div></div>
+    <div id="hurt"></div>
+    <div id="end" hidden></div>
+  </div>
+  <div class="touchbtn" id="fire" hidden>FIRE</div>
+  <div class="touchbtn" id="use" hidden>E</div>
+  <div id="overlay"><div>
+    <h1>SALTGLASS KEY</h1>
+    <p>The Meridian Array was built to push storms away from the coast. Three weeks after it was shut down, it switched itself back on and started pulling them in. Its repair drones, the Shrikes, now guard the station.</p>
+    <p>You kept this place running for six years. Get inside the cliff and turn the core off.</p>
+    <p><b>Click to play</b><br />WASD move · Shift run · Space jump · Mouse aim · Click fire · E use · R restart<br />
+    <small>F fly · [ ] time of day · H hide stats · Touch: left side move, right side look, buttons to fire and use</small></p>
+    <p><small>Everything here is code: no models, no textures, no images. <a href="../" style="color:#9fe3ff;pointer-events:auto">Back to the open world</a></small></p>
+  </div></div>
+  <pre id="error" hidden></pre>
+  <script type="module" src="../src/island/main.js"></script>
+</body>
+</html>

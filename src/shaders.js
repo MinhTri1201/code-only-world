@@ -4,151 +4,10 @@
 
 import { WORLD, ATMO, CLOUDS, MOON, TREES, glf, glv3 } from './config.js';
 
-export const VERT = /* glsl */ `#version 300 es
-void main() {
-  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}`;
-
-export const FRAG = /* glsl */ `#version 300 es
-precision highp float;
-precision highp int;
-out vec4 fragColor;
-
-uniform vec2  uRes;
-uniform float uTime;
-uniform vec3  uCamPos;
-uniform mat3  uCamRot;      // columns: right, up, back
-uniform float uTanHalfFov;
-uniform vec3  uSunDir;
-uniform vec3  uSunE;        // sunlight reaching the ground (CPU, atmosphere.js)
-uniform vec3  uSkyAmb;      // sky ambient light (CPU, atmosphere.js)
-uniform float uExposure;
-uniform vec3  uSunECloud;   // sunlight at cloud height (stays on after ground sunset)
-uniform vec3  uMoonDir;
-uniform vec3  uMoonE;       // moonlight reaching the ground (0 by day)
-uniform float uNight;       // 0 day .. 1 full night (star visibility)
-uniform float uStarAngle;   // rotation of the starry sky
-
-#define PI 3.14159265359
-const float WATER_LEVEL = ${glf(WORLD.waterLevel)};
-const float T_SCALE     = ${glf(WORLD.terrainScale)};
-const float T_HEIGHT    = ${glf(WORLD.terrainHeight)};
-const float T_TOP       = ${glf(WORLD.terrainHeight * 2)};
-const float MAX_DIST    = ${glf(WORLD.maxDist)};
-
-const float R_E   = ${glf(ATMO.earthRadius)};
-const float R_A   = ${glf(ATMO.atmoRadius)};
-const vec3  BETA_R = ${glv3(ATMO.betaR)};
-const float BETA_M = ${glf(ATMO.betaM)};
-const float H_R   = ${glf(ATMO.hR)};
-const float H_M   = ${glf(ATMO.hM)};
-const float MIE_G = ${glf(ATMO.mieG)};
-const float SUN_I = ${glf(ATMO.sunIntensity)};
-
-const float CL_BOT  = ${glf(CLOUDS.bottom)};
-const float CL_TOP  = ${glf(CLOUDS.top)};
-const float CL_MAX  = ${glf(CLOUDS.maxDist)};
-const float CL_COV  = ${glf(CLOUDS.coverage)};
-const float CL_EXT  = ${glf(CLOUDS.extinction)};
-const vec2  CL_WIND = vec2(${glf(CLOUDS.wind[0])}, ${glf(CLOUDS.wind[1])});
-
-const float TREE_CELL = ${glf(TREES.cell)};
-const float TREE_NEAR = ${glf(TREES.near)};
-const float TREE_TOP  = ${glf(TREES.maxHeight + 2)};
-
-const float MOON_R  = ${glf(MOON.radius)};
-const vec3  MOON_TINT = ${glv3(MOON.tint)};
-
-// ---------------------------------------------------------------- noise ----
-// Must match terrain.js exactly (that is what you walk on).
-float hash12(vec2 p) {
-  p = 50.0 * fract(p * 0.3183099 + vec2(0.71, 0.113));
-  return -1.0 + 2.0 * fract(p.x * p.y * (p.x + p.y));
-}
-
-// value noise + analytic derivatives
-vec3 noised(vec2 x) {
-  vec2 p = floor(x), w = fract(x);
-  vec2 u  = w * w * w * (w * (w * 6.0 - 15.0) + 10.0);
-  vec2 du = 30.0 * w * w * (w * (w - 2.0) + 1.0);
-  float a = hash12(p), b = hash12(p + vec2(1, 0));
-  float c = hash12(p + vec2(0, 1)), d = hash12(p + vec2(1, 1));
-  float k0 = a, k1 = b - a, k2 = c - a, k4 = a - b - c + d;
-  return vec3(k0 + k1 * u.x + k2 * u.y + k4 * u.x * u.y,
-              du * (vec2(k1, k2) + k4 * u.yx));
-}
-
-const mat2 M2 = mat2(0.8, -0.6, 0.6, 0.8);
-
-// Erosion-like fbm: octaves are damped where the slope is already steep.
-float terrain(vec2 xz, int octaves) {
-  vec2 p = xz * T_SCALE;
-  float a = 0.0, b = 1.0;
-  vec2 d = vec2(0.0);
-  for (int i = 0; i < 16; i++) {
-    if (i >= octaves) break;
-    vec3 n = noised(p);
-    d += n.yz;
-    a += b * n.x / (1.0 + dot(d, d));
-    b *= 0.5;
-    p = M2 * p * 2.0;
-  }
-  return T_HEIGHT * a;
-}
-
-// ------------------------------------------------------------ raymarch ----
-// can: the parts of the ray inside the tree layer (< TREE_TOP above the
-// ground) near the camera, so the tree pass only walks those: x..y is the
-// first stretch, z is where the last one starts (-1 = none).
-float castTerrain(vec3 ro, vec3 rd, float tmax, out vec3 can) {
-  can = vec3(-1.0);
-  bool inside = false;
-  float tmin = 0.1;
-  if (ro.y > T_TOP) {
-    if (rd.y >= 0.0) return -1.0;
-    tmin = max(tmin, (ro.y - T_TOP) / -rd.y);
-  }
-  if (rd.y > 0.0) tmax = min(tmax, (T_TOP - ro.y) / rd.y);
-  float t = tmin;
-  for (int i = 0; i < 400; i++) {
-    vec3 p = ro + t * rd;
-    float h = p.y - terrain(p.xz, 9);
-    if (t < TREE_NEAR) {
-      bool now = h < TREE_TOP;
-      if (now && !inside) { if (can.x < 0.0) can.x = t; else can.z = t; }
-      if (!now && inside && can.y < 0.0) can.y = t;
-      inside = now;
-    }
-    if (abs(h) < 0.0015 * t) return t;
-    if (t > tmax) return -1.0;
-    t += 0.4 * h;
-  }
-  return t > tmax ? -1.0 : t;
-}
-
-vec3 terrainNormal(vec3 p, float t) {
-  int oct = int(clamp(15.0 - log2(1.0 + t * 0.1), 9.0, 15.0));
-  vec2 e = vec2(0.0015 * t + 0.01, 0.0);
-  return normalize(vec3(terrain(p.xz - e.xy, oct) - terrain(p.xz + e.xy, oct),
-                        2.0 * e.x,
-                        terrain(p.xz - e.yx, oct) - terrain(p.xz + e.yx, oct)));
-}
-
-float softShadow(vec3 ro, vec3 rd) {
-  float res = 1.0, t = 0.5;
-  for (int i = 0; i < 80; i++) {
-    vec3 p = ro + t * rd;
-    float h = p.y - terrain(p.xz, 8);
-    res = min(res, 12.0 * h / t);
-    t += clamp(h, 0.5 + t * 0.02, 80.0);
-    if (res < -0.2 || p.y > T_TOP) break;
-  }
-  res = clamp(res, 0.0, 1.0);
-  return res * res * (3.0 - 2.0 * res);
-}
-
-// ---------------------------------------------------------- atmosphere ----
+// Sky, clouds, night sky and the moon. Shared with the island level
+// (src/island/shader.js). Needs hash12, noised, M2, PI and the ATMO/CLOUDS/
+// MOON constants (R_E, CL_BOT, MOON_R, ...) defined before it.
+export const SKY_GLSL = /* glsl */ `// ---------------------------------------------------------- atmosphere ----
 float distToTop(float r, float mu) {
   float c = (r - R_A) * (r + R_A), b = r * mu;
   float sq = sqrt(max(b * b - c, 0.0));
@@ -458,7 +317,153 @@ float cloudShadow(vec3 p) {
   return max(exp(-CL_EXT * col / sy), 0.08);
 }
 
-// --------------------------------------------------------------- trees ----
+`;
+
+export const VERT = /* glsl */ `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+export const FRAG = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 fragColor;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform mat3  uCamRot;      // columns: right, up, back
+uniform float uTanHalfFov;
+uniform vec3  uSunDir;
+uniform vec3  uSunE;        // sunlight reaching the ground (CPU, atmosphere.js)
+uniform vec3  uSkyAmb;      // sky ambient light (CPU, atmosphere.js)
+uniform float uExposure;
+uniform vec3  uSunECloud;   // sunlight at cloud height (stays on after ground sunset)
+uniform vec3  uMoonDir;
+uniform vec3  uMoonE;       // moonlight reaching the ground (0 by day)
+uniform float uNight;       // 0 day .. 1 full night (star visibility)
+uniform float uStarAngle;   // rotation of the starry sky
+
+#define PI 3.14159265359
+const float WATER_LEVEL = ${glf(WORLD.waterLevel)};
+const float T_SCALE     = ${glf(WORLD.terrainScale)};
+const float T_HEIGHT    = ${glf(WORLD.terrainHeight)};
+const float T_TOP       = ${glf(WORLD.terrainHeight * 2)};
+const float MAX_DIST    = ${glf(WORLD.maxDist)};
+
+const float R_E   = ${glf(ATMO.earthRadius)};
+const float R_A   = ${glf(ATMO.atmoRadius)};
+const vec3  BETA_R = ${glv3(ATMO.betaR)};
+const float BETA_M = ${glf(ATMO.betaM)};
+const float H_R   = ${glf(ATMO.hR)};
+const float H_M   = ${glf(ATMO.hM)};
+const float MIE_G = ${glf(ATMO.mieG)};
+const float SUN_I = ${glf(ATMO.sunIntensity)};
+
+const float CL_BOT  = ${glf(CLOUDS.bottom)};
+const float CL_TOP  = ${glf(CLOUDS.top)};
+const float CL_MAX  = ${glf(CLOUDS.maxDist)};
+const float CL_COV  = ${glf(CLOUDS.coverage)};
+const float CL_EXT  = ${glf(CLOUDS.extinction)};
+const vec2  CL_WIND = vec2(${glf(CLOUDS.wind[0])}, ${glf(CLOUDS.wind[1])});
+
+const float TREE_CELL = ${glf(TREES.cell)};
+const float TREE_NEAR = ${glf(TREES.near)};
+const float TREE_TOP  = ${glf(TREES.maxHeight + 2)};
+
+const float MOON_R  = ${glf(MOON.radius)};
+const vec3  MOON_TINT = ${glv3(MOON.tint)};
+
+// ---------------------------------------------------------------- noise ----
+// Must match terrain.js exactly (that is what you walk on).
+float hash12(vec2 p) {
+  p = 50.0 * fract(p * 0.3183099 + vec2(0.71, 0.113));
+  return -1.0 + 2.0 * fract(p.x * p.y * (p.x + p.y));
+}
+
+// value noise + analytic derivatives
+vec3 noised(vec2 x) {
+  vec2 p = floor(x), w = fract(x);
+  vec2 u  = w * w * w * (w * (w * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * w * w * (w * (w - 2.0) + 1.0);
+  float a = hash12(p), b = hash12(p + vec2(1, 0));
+  float c = hash12(p + vec2(0, 1)), d = hash12(p + vec2(1, 1));
+  float k0 = a, k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+  return vec3(k0 + k1 * u.x + k2 * u.y + k4 * u.x * u.y,
+              du * (vec2(k1, k2) + k4 * u.yx));
+}
+
+const mat2 M2 = mat2(0.8, -0.6, 0.6, 0.8);
+
+// Erosion-like fbm: octaves are damped where the slope is already steep.
+float terrain(vec2 xz, int octaves) {
+  vec2 p = xz * T_SCALE;
+  float a = 0.0, b = 1.0;
+  vec2 d = vec2(0.0);
+  for (int i = 0; i < 16; i++) {
+    if (i >= octaves) break;
+    vec3 n = noised(p);
+    d += n.yz;
+    a += b * n.x / (1.0 + dot(d, d));
+    b *= 0.5;
+    p = M2 * p * 2.0;
+  }
+  return T_HEIGHT * a;
+}
+
+// ------------------------------------------------------------ raymarch ----
+// can: the parts of the ray inside the tree layer (< TREE_TOP above the
+// ground) near the camera, so the tree pass only walks those: x..y is the
+// first stretch, z is where the last one starts (-1 = none).
+float castTerrain(vec3 ro, vec3 rd, float tmax, out vec3 can) {
+  can = vec3(-1.0);
+  bool inside = false;
+  float tmin = 0.1;
+  if (ro.y > T_TOP) {
+    if (rd.y >= 0.0) return -1.0;
+    tmin = max(tmin, (ro.y - T_TOP) / -rd.y);
+  }
+  if (rd.y > 0.0) tmax = min(tmax, (T_TOP - ro.y) / rd.y);
+  float t = tmin;
+  for (int i = 0; i < 400; i++) {
+    vec3 p = ro + t * rd;
+    float h = p.y - terrain(p.xz, 9);
+    if (t < TREE_NEAR) {
+      bool now = h < TREE_TOP;
+      if (now && !inside) { if (can.x < 0.0) can.x = t; else can.z = t; }
+      if (!now && inside && can.y < 0.0) can.y = t;
+      inside = now;
+    }
+    if (abs(h) < 0.0015 * t) return t;
+    if (t > tmax) return -1.0;
+    t += 0.4 * h;
+  }
+  return t > tmax ? -1.0 : t;
+}
+
+vec3 terrainNormal(vec3 p, float t) {
+  int oct = int(clamp(15.0 - log2(1.0 + t * 0.1), 9.0, 15.0));
+  vec2 e = vec2(0.0015 * t + 0.01, 0.0);
+  return normalize(vec3(terrain(p.xz - e.xy, oct) - terrain(p.xz + e.xy, oct),
+                        2.0 * e.x,
+                        terrain(p.xz - e.yx, oct) - terrain(p.xz + e.yx, oct)));
+}
+
+float softShadow(vec3 ro, vec3 rd) {
+  float res = 1.0, t = 0.5;
+  for (int i = 0; i < 80; i++) {
+    vec3 p = ro + t * rd;
+    float h = p.y - terrain(p.xz, 8);
+    res = min(res, 12.0 * h / t);
+    t += clamp(h, 0.5 + t * 0.02, 80.0);
+    if (res < -0.2 || p.y > T_TOP) break;
+  }
+  res = clamp(res, 0.0, 1.0);
+  return res * res * (3.0 - 2.0 * res);
+}
+
+${SKY_GLSL}// --------------------------------------------------------------- trees ----
 // Where forests grow: noise patches, not too high, not wet, gentle slopes.
 float forestPatch(vec2 xz) {
   float f = 0.5 + 0.5 * (0.65 * noised(xz * 0.0024 + 31.0).x + 0.35 * noised(xz * 0.0095 - 7.0).x);
