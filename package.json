@@ -1,0 +1,14 @@
+{
+  "name": "code-only-world",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A realistic 3D world in the browser made only from code: no models, no textures.",
+  "type": "module",
+  "scripts": {
+    "dev": "node tools/serve.mjs 8080",
+    "shot": "node tools/screenshot.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  }
+}

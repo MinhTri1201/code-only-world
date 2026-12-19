@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Code-Only World</title>
+  <style>
+    [hidden] { display: none !important; }
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: auto; }
+    #hud {
+      position: fixed; top: 10px; left: 12px; margin: 0;
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: #fff; text-shadow: 0 1px 2px #000a; white-space: pre; pointer-events: none;
+    }
+    #overlay {
+      position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none;
+      font: 15px/1.6 system-ui, sans-serif; color: #fff; text-shadow: 0 1px 3px #000;
+    }
+    #overlay div { background: #0007; padding: 18px 24px; border-radius: 10px; text-align: center; }
+    #overlay b { font-size: 18px; }
+    #error {
+      position: fixed; inset: 20px; margin: 0; padding: 16px; overflow: auto;
+      background: #200; color: #f88; font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <pre id="hud" hidden></pre>
+  <div id="overlay"><div>
+    <b>Click to play</b><br />
+    WASD move · Shift run · Space jump · Mouse look<br />
+    F fly (Space/C up/down) · [ ] time of day · T time-lapse<br />
+    − = exposure · H hide HUD · Esc release mouse<br />
+    <small>Touch: left side move, right side look, double-tap jump</small>
+  </div></div>
+  <pre id="error" hidden></pre>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
